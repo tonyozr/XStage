@@ -1,0 +1,13 @@
+[package]
+name = "xstage"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+x11rb = { version = "0.13.1", default-features = false }
+ctrlc = { version = "3.4", features = ["termination"] }
+
+[features]
+default = []
+composite = ["x11rb/composite"]
