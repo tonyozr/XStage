@@ -385,6 +385,12 @@ impl X {
             height: g.height,
         })
     }
+    pub fn viewable(&self, id: Id) -> bool {
+        let asked = self.c.get_window_attributes(id).ok();
+        asked
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|a| a.map_state == MapState::VIEWABLE)
+    }
     pub fn hide(&self, id: Id) -> Result<()> {
         self.send(self.root, id, self.a.WM_CHANGE_STATE, [3, 0, 0, 0, 0])
     }

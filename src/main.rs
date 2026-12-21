@@ -308,6 +308,16 @@ impl App {
         self.ui
             .images
             .retain(|id, _| self.scenes.index(*id).is_some());
+        // Minimized by the user: the picture is from when the window came up
+        // (an X client's is black then) or became active. PawShell's server
+        // still has X clients' pixels, others are unmapped by now.
+        for &id in &flights {
+            if self.x.viewable(id)
+                && let Ok(p) = self.x.capture(id)
+            {
+                self.ui.images.insert(id, p);
+            }
+        }
         let focus = explicit.or_else(|| self.x.first(self.x.root, self.x.a._NET_ACTIVE_WINDOW));
         if let Some(id) = focus
             && clients
