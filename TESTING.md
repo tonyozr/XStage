@@ -20,9 +20,9 @@ The two synthetic application colors were #4583ca and #72549c. The unobscured pr
 
 ### How to repeat
 
-Run `cargo test`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo build --locked`. The five unit tests cover ownership of minimized windows, grouping and reassignment, the six-card limit, icon parsing and the relaunch interval.
+Run `cargo test`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo build --locked`. The eight unit tests cover reveal geometry and scaling, application labels, native minimization, recent scene ordering, ownership of minimized windows, grouping and reassignment, the six-card limit, icon parsing and the relaunch interval.
 
-Run `python3 tests/openbox.py` in a disposable, empty Openbox session with python-xlib installed. XTEST generates pointer input in the test only. The test starts its own XEmbed tray, creates three clients, checks the initial state, immediate duplicate launch, both tray transitions, card click, pull into current scene, relaunch after 15 seconds, persisted Disabled state, immediate toggle and restoration on quit. Allow about 20 seconds. Set EXPECT_OCCLUDED=1 to require the purple sample. Set XSTAGE_BIN to an absolute executable path to override target/debug/xstage.
+Run `python3 tests/openbox.py` in a disposable, empty Openbox session with python-xlib installed. XTEST generates pointer input in the test only. The test starts its own XEmbed tray, creates three clients, checks the initial state, immediate duplicate launch, both tray transitions, card click, legacy WM_HINTS icons, preview expansion, temporary Stage coordinates, dock hint restoration and overlay cleanup with unchanged client sizes, pull into current scene, native minimize and restore from the first card, overlap hiding and edge reveal, relaunch after 15 seconds, persisted Disabled state, immediate toggle and restoration on quit. Allow about 20 seconds. Set EXPECT_OCCLUDED=1 to require the purple sample. Set XSTAGE_BIN to an absolute executable path to override target/debug/xstage.
 
 For the other build use `cargo build --locked --features composite`. Disable Composite and Damage via Xorg server options for the first row. Merely stopping picom leaves the server extensions available.
 

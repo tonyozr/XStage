@@ -11,7 +11,7 @@ x11rb::atom_manager! {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_WM_DESKTOP, _NET_CURRENT_DESKTOP,
         _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DOCK,
-        _NET_WM_NAME, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
+        _NET_WM_NAME, _NET_WM_ICON_GEOMETRY, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
         _NET_SYSTEM_TRAY_OPCODE, _XEMBED_INFO, _XSTAGE_CONTROL, _XSTAGE_ENABLED,
     }
 }
@@ -23,6 +23,75 @@ pub struct X {
     pub tray: Atom,
     pub singleton: Atom,
 }
+fn app_label(class: &str, instance: &str, title: &str) -> String {
+    for raw in [class, instance] {
+        let name = raw
+            .trim()
+            .rsplit(['/', '\\', ':'])
+            .next()
+            .unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        let code = lower
+            .trim_start_matches("pid")
+            .trim_start_matches(['-', '_', ':', ' ']);
+        if !name.chars().any(char::is_alphabetic)
+            || code.chars().all(|c| c.is_ascii_digit())
+            || code
+                .strip_prefix("0x")
+                .is_some_and(|s| s.chars().all(|c| c.is_ascii_hexdigit()))
+            || matches!(
+                lower.as_str(),
+                "unknown" | "application" | "chrome_widgetwin_1" | "applicationframehost"
+            )
+        {
+            continue;
+        }
+        let name = if lower.ends_with(".exe") {
+            &name[..name.len() - 4]
+        } else if name.matches('.').count() >= 2 {
+            name.rsplit('.').next().unwrap()
+        } else {
+            name
+        };
+        let known = match name.to_ascii_lowercase().as_str() {
+            "msedge" => Some("Microsoft Edge"),
+            "chrome" | "google-chrome" => Some("Google Chrome"),
+            "code" | "code-oss" => Some("Visual Studio Code"),
+            "winword" => Some("Microsoft Word"),
+            "powerpnt" => Some("PowerPoint"),
+            "explorer" => Some("File Explorer"),
+            "windowsterminal" => Some("Windows Terminal"),
+            "gnome-terminal-server" => Some("Terminal"),
+            _ => None,
+        };
+        if let Some(label) = known {
+            return label.into();
+        }
+        if !name.is_empty() {
+            let mut chars = name.chars();
+            return format!("{}{}", chars.next().unwrap().to_uppercase(), chars.as_str())
+                .replace(['_', '-'], " ");
+        }
+    }
+    title
+        .rsplit_once(" - ")
+        .map_or(title, |(_, app)| app)
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn application_names() {
+    assert_eq!(
+        app_label(r"win32:C:\Apps\msedge.exe", "", "doc"),
+        "Microsoft Edge"
+    );
+    assert_eq!(app_label("", "", "Отчёт - Блокнот"), "Блокнот");
+    assert_eq!(app_label("Pid-123", "123", "file - Блокнот"), "Блокнот");
+    assert_eq!(app_label("0xF123", "editor.exe", "doc"), "Editor");
+    assert_eq!(app_label("org.gnome.Nautilus", "", "Home"), "Nautilus");
+}
+
 impl X {
     pub fn open() -> Result<Self> {
         let (c, n) = x11rb::connect(None)?;
@@ -178,23 +247,44 @@ impl X {
             }
             let class = self.text(id, AtomEnum::WM_CLASS.into());
             let app = class.split('\0').nth(1).unwrap_or(&class).trim();
-            if app.is_empty() || app.eq_ignore_ascii_case("xstage") {
+            if (!self.paw && app.is_empty()) || app.eq_ignore_ascii_case("xstage") {
                 continue;
             }
-            if self.text(id, a._NET_WM_NAME).is_empty()
-                && self.text(id, AtomEnum::WM_NAME.into()).is_empty()
-            {
+            let mut title = self.text(id, a._NET_WM_NAME);
+            if title.is_empty() {
+                title = self.text(id, AtomEnum::WM_NAME.into());
+            }
+            if title.is_empty() {
                 continue;
             }
+            let label = app_label(app, class.split('\0').next().unwrap_or_default(), &title);
             let hidden = states.contains(&a._NET_WM_STATE_HIDDEN)
                 || (!self.paw && self.first(id, a.WM_STATE) == Some(3));
             clients.push(Client {
                 id,
-                app: app.to_owned(),
+                app: if app.is_empty() {
+                    self.first(id, a._NET_WM_PID)
+                        .filter(|pid| *pid != 0)
+                        .map_or_else(|| format!("window:{id}"), |pid| format!("pid:{pid}"))
+                } else {
+                    app.to_owned()
+                },
+                label,
                 hidden,
             });
         }
         Ok(clients)
+    }
+    pub fn bounds(&self, id: Id) -> Result<Rectangle> {
+        let geometry = self.c.get_geometry(id)?;
+        let position = self.c.translate_coordinates(id, self.root, 0, 0)?.reply()?;
+        let g = geometry.reply()?;
+        Ok(Rectangle {
+            x: position.dst_x,
+            y: position.dst_y,
+            width: g.width,
+            height: g.height,
+        })
     }
     pub fn hide(&self, id: Id) -> Result<()> {
         if self.paw {

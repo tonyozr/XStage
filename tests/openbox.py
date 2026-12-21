@@ -2,6 +2,7 @@
 import subprocess as sp
 import os, tempfile, time
 from pathlib import Path
+import Xlib.protocol.event
 from Xlib import display, X, Xatom
 from Xlib.ext import xtest
 
@@ -18,14 +19,14 @@ def status(expected):
     time.sleep(.5)
     result = run('--status')
     assert result == expected, (expected, result)
-def click(x,y,drag=0):
+def click(x,y,drag=0,wait=.65):
     xtest.fake_input(d,X.MotionNotify,x=x,y=y)
     xtest.fake_input(d,X.ButtonPress,1)
     if drag:
         xtest.fake_input(d,X.MotionNotify,x=x+drag,y=y)
     xtest.fake_input(d,X.ButtonRelease,1)
     d.sync()
-    time.sleep(.65)
+    time.sleep(wait)
 
 def window(x,y,width,height,color,override=False):
     return root.create_window(x,y,width,height,0,X.CopyFromParent,
@@ -35,7 +36,13 @@ def app(name,x,color):
     w=window(x,250,310,285,color)
     w.set_wm_name(name)
     w.set_wm_class(name.lower(),name)
-    w.change_property(atom('_NET_WM_ICON'),Xatom.CARDINAL,32,[32,32]+[0xff000000|color]*1024)
+    if name=='Editor':
+        pix=root.create_pixmap(32,32,d.screen().root_depth)
+        pix.fill_rectangle(pix.create_gc(foreground=color),0,0,32,32)
+        w.set_wm_hints(flags=4,icon_pixmap=pix)
+    else:
+        w.change_property(atom('_NET_WM_ICON'),Xatom.CARDINAL,32,[32,32]+[0xff000000|color]*1024)
+    w.change_property(atom('_NET_WM_ICON_GEOMETRY'),Xatom.CARDINAL,32,[500,960,48,48])
     w.map()
     d.sync()
     time.sleep(.22)
@@ -105,12 +112,52 @@ try:
     assert len(cards())==2
     first=min(cards(),key=lambda w:w.get_geometry().y)
     before=[shown(w) for w in [a,b,c]]
-    click(65,first.get_geometry().y+46)
+    click(65,first.get_geometry().y+46,wait=.045)
+    def reveals():
+        return [w for w in root.query_tree().children if w.get_wm_name()=='XStage reveal']
+    overlay,=reveals()
+    width=overlay.get_geometry().width
+    time.sleep(.055)
+    assert width<overlay.get_geometry().width<=310
+    time.sleep(.18)
+    def origin(w):
+        return list(w.get_full_property(atom('_NET_WM_ICON_GEOMETRY'),Xatom.CARDINAL).value)
+    assert any(origin(w)[0]<190 for w in [a,b,c])
+    time.sleep(.38)
+    assert all(origin(w)==[500,960,48,48] for w in [a,b,c])
+    print('PASS stage origin and dock hint restoration',flush=True)
+    # One window is kept for all reveals, off the screen between them.
+    parked=reveals()
+    assert [w.id for w in parked]==[overlay.id]
+    g=parked[0].get_geometry()
+    assert g.x+g.width<=0 and g.y+g.height<=0,(g.x,g.y,g.width,g.height)
+    assert all((w.get_geometry().width,w.get_geometry().height)==(310,285) for w in [a,b,c])
+    print('PASS expanding preview, cleanup and client sizes',flush=True)
     after=[shown(w) for w in [a,b,c]]
     assert after!=before and sum(after)==1,(before,after)
     click(65,cards()[0].get_geometry().y+46,240)
     assert sum(map(shown,[a,b,c]))==2 and len(cards())==1
     print('PASS tray, grace, switching, pull from scene',flush=True)
+    # Native minimize of one group member should create a separate card.
+    member=next(w for w in [a,b,c] if shown(w))
+    event=Xlib.protocol.event.ClientMessage(window=member,client_type=atom('WM_CHANGE_STATE'),data=(32,[3,0,0,0,0]))
+    root.send_event(event,event_mask=X.SubstructureRedirectMask|X.SubstructureNotifyMask)
+    d.sync()
+    time.sleep(1)
+    assert not shown(member) and len(cards())==2
+    first=min(cards(),key=lambda w:w.get_geometry().y)
+    click(65,first.get_geometry().y+46)
+    assert shown(member) and sum(map(shown,[a,b,c]))==1
+    member.configure(x=15,y=250)
+    xtest.fake_input(d,X.MotionNotify,x=620,y=400)
+    d.sync()
+    time.sleep(1.3)
+    assert all(w.get_geometry().x<0 for w in cards())
+    xtest.fake_input(d,X.MotionNotify,x=1,y=400)
+    d.sync()
+    time.sleep(.6)
+    assert all(w.get_geometry().x>=0 for w in cards())
+    print('PASS native minimize, MRU, overlap and edge reveal',flush=True)
     time.sleep(max(0,start+15.3-time.monotonic()))
     run()
     status('Disabled')

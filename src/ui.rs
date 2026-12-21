@@ -3,7 +3,7 @@ use crate::{
     scenes::{Id, Scenes},
     x::{Preview, X},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, env};
 use x11rb::{connection::Connection, protocol::xproto::*, wrapper::ConnectionExt as _};
 
@@ -12,15 +12,30 @@ const HEIGHT: u16 = 116;
 pub fn status(enabled: bool) -> &'static str {
     if enabled { "Enabled" } else { "Disabled" }
 }
+struct Motion {
+    w: Id,
+    left: i32,
+    top: i32,
+    target: i32,
+    fly: bool,
+}
 pub struct Ui {
+    pub bounds: HashMap<Id, Rectangle>,
+    pub overlap: bool,
+    height: i32,
+    hidden: bool,
+    hover: Option<Id>,
+    moving: bool,
+    next_pointer: Instant,
+    hold: Instant,
     pub icon: Id,
     owner: Id,
-    gc: Gcontext,
+    pub(crate) gc: Gcontext,
     pub menu: Id,
     pub menu_open: bool,
     pub cards: Vec<(Id, Id, String)>,
     icons: HashMap<Id, Vec<u8>>,
-    motion: Vec<(Id, i32, i32, i32)>,
+    motion: Vec<Motion>,
     since: Instant,
     pub images: HashMap<Id, Preview>,
     pub drag: Option<(Id, i16, i16)>,
@@ -30,7 +45,16 @@ impl Ui {
     pub fn new(x: &X, enabled: bool) -> Result<Self> {
         let gc = x.c.generate_id()?;
         let font = x.c.generate_id()?;
-        x.c.open_font(font, b"fixed")?;
+        if x.c
+            .open_font(
+                font,
+                b"-misc-fixed-medium-r-normal--13-120-75-75-c-70-iso10646-1",
+            )?
+            .check()
+            .is_err()
+        {
+            x.c.open_font(font, b"fixed")?;
+        }
         x.c.create_gc(
             gc,
             x.root,
@@ -39,6 +63,14 @@ impl Ui {
         let menu = x.window(140, 58, true)?;
         x.identify(menu, "XStage menu")?;
         Ok(Self {
+            bounds: HashMap::new(),
+            overlap: false,
+            height: 0,
+            hidden: false,
+            hover: None,
+            moving: false,
+            next_pointer: Instant::now(),
+            hold: Instant::now(),
             icon: 0,
             owner: 0,
             gc,
@@ -117,18 +149,20 @@ impl Ui {
     }
     fn label(&self, x: &X, w: Id, left: i16, y: i16, s: &str) -> Result<()> {
         x.c.change_gc(self.gc, &ChangeGCAux::new().foreground(0xf1f5ff))?;
-        let text = s
-            .chars()
-            .take(if left > 10 { 20 } else { 25 })
+        let limit = if left > 10 { 18 } else { 22 };
+        let mut text = s.chars().take(limit + 1).collect::<Vec<_>>();
+        if text.len() > limit {
+            text.truncate(limit - 3);
+            text.extend(['.'; 3]);
+        }
+        let chars = text
+            .into_iter()
             .map(|c| {
-                if c.is_ascii_graphic() || c == ' ' {
-                    c as u8
-                } else {
-                    b'?'
-                }
+                let [byte1, byte2] = u16::try_from(c as u32).unwrap_or(63).to_be_bytes();
+                Char2b { byte1, byte2 }
             })
             .collect::<Vec<_>>();
-        x.c.image_text8(w, self.gc, left, y, &text)?;
+        x.c.image_text16(w, self.gc, left, y, &chars)?;
         Ok(())
     }
     fn paint_icon(&self, x: &X) -> Result<()> {
@@ -187,72 +221,174 @@ impl Ui {
         x.c.unmap_window(self.menu)?;
         Ok(())
     }
-    pub fn layout(&mut self, x: &X, s: &Scenes) -> Result<()> {
+    pub fn layout(&mut self, x: &X, s: &Scenes, flights: &[Id]) -> Result<()> {
         let cards = s.cards();
-        if self
-            .cards
-            .iter()
-            .map(|(_, id, name)| (*id, name))
-            .eq(cards.iter().map(|(id, name)| (*id, name)))
+        let h = i32::from(x.c.get_geometry(x.root)?.reply()?.height);
+        if self.height == h
+            && self
+                .cards
+                .iter()
+                .map(|(_, id, name)| (*id, name))
+                .eq(cards.iter().map(|(id, name)| (*id, name)))
         {
             return Ok(());
         }
-        let mut previous = HashMap::new();
-        self.motion.clear();
-        self.icons.clear();
-        for (window, id, _) in self.cards.drain(..) {
-            let g = x.c.get_geometry(window)?.reply()?;
-            previous.insert(id, (i32::from(g.x), i32::from(g.y)));
-            x.c.destroy_window(window)?;
+        if cards.is_empty() {
+            self.hidden = false;
+            self.hover = None;
+            self.hold = Instant::now();
         }
-        let h = i32::from(x.c.get_geometry(x.root)?.reply()?.height);
+        self.height = h;
+        // A card that goes leaves its window to one that comes: opening a
+        // window holds up PawShell's server in the middle of a reveal.
+        let (mut old, mut spare): (Vec<_>, Vec<_>) = std::mem::take(&mut self.cards)
+            .into_iter()
+            .partition(|(_, id, _)| cards.iter().any(|c| c.0 == *id));
+        for (_, id, _) in &spare {
+            self.icons.remove(id);
+        }
+        self.motion.clear();
         let stride = (i32::from(HEIGHT) + 12).min(h / cards.len().max(1) as i32);
         let start = (h - stride * cards.len() as i32) / 2;
         for (i, (id, name)) in cards.into_iter().enumerate() {
             let target = start + i as i32 * stride;
-            let (left, top) = previous
-                .get(&id)
-                .copied()
-                .unwrap_or((-i32::from(WIDTH), target));
-            if let Ok(raw) = x.values(id, x.a._NET_WM_ICON)
-                && let Some(pixels) = crate::icon::small(&raw)
-            {
-                self.icons.insert(id, pixels);
-            }
-            let w = x.window(WIDTH, HEIGHT, true)?;
-            self.motion.push((w, left, top, target));
-            x.identify(w, "XStage")?;
-            x.c.configure_window(
-                w,
-                &ConfigureWindowAux::new()
-                    .x(left)
-                    .y(top)
-                    .stack_mode(StackMode::ABOVE),
-            )?;
+            let (w, left, top, fly) = if let Some(index) = old.iter().position(|c| c.1 == id) {
+                let (w, _, _) = old.swap_remove(index);
+                let g = x.c.get_geometry(w)?.reply()?;
+                (w, i32::from(g.x), i32::from(g.y), false)
+            } else {
+                let w = match spare.pop() {
+                    Some((w, _, _)) => w,
+                    None => {
+                        let w = x.window(WIDTH, HEIGHT, true)?;
+                        x.identify(w, "XStage")?;
+                        w
+                    }
+                };
+                if let Some(pixels) = crate::icon::load(x, id) {
+                    self.icons.insert(id, pixels);
+                }
+                let (left, top, fly) = if flights.contains(&id)
+                    && let Some(r) = self.bounds.get(&id)
+                {
+                    self.hold = Instant::now() + Duration::from_millis(390);
+                    self.hidden = false;
+                    (
+                        i32::from(r.x) + (i32::from(r.width) - i32::from(WIDTH)) / 2,
+                        i32::from(r.y) + (i32::from(r.height) - i32::from(HEIGHT)) / 2,
+                        true,
+                    )
+                } else {
+                    (-i32::from(WIDTH), target, false)
+                };
+                x.c.configure_window(w, &ConfigureWindowAux::new().x(left).y(top))?;
+                (w, left, top, fly)
+            };
             self.cards.push((w, id, name));
+            self.motion.push(Motion {
+                w,
+                left,
+                top,
+                target,
+                fly,
+            });
             x.c.map_window(w)?;
             self.paint(x, w)?;
         }
+        for (w, _, _) in spare {
+            x.c.destroy_window(w)?;
+        }
         self.since = Instant::now();
+        self.moving = true;
         Ok(())
     }
-    pub fn animate(&mut self, x: &X, now: Instant) -> Result<()> {
-        if self.motion.is_empty() {
+
+    pub fn pointer(&mut self, x: &X, now: Instant) -> Result<()> {
+        if self.cards.is_empty() || self.drag.is_some() || now < self.next_pointer {
             return Ok(());
         }
-        let t = (now.saturating_duration_since(self.since).as_secs_f32() / 0.35).min(1.0);
-        let ease = 1.0 - (1.0 - t).powi(3);
-        let lerp = |a: i32, b: i32| a + ((b - a) as f32 * ease).round() as i32;
-        for &(w, left, top, target) in &self.motion {
-            x.c.configure_window(
-                w,
-                &ConfigureWindowAux::new()
-                    .x(lerp(left, 10))
-                    .y(lerp(top, target)),
-            )?;
+        if self.moving && self.motion.iter().any(|m| m.fly) {
+            return Ok(());
         }
-        if t >= 1. {
-            self.motion.clear();
+        self.next_pointer = now + Duration::from_millis(30);
+        let p = x.c.query_pointer(x.root)?.reply()?;
+        let hover = self.cards.iter().find(|c| c.0 == p.child).map(|c| c.0);
+        let inside = p.root_x <= WIDTH as i16 + 24;
+        if inside && !self.hidden {
+            self.hold = self.hold.max(now + Duration::from_millis(150));
+        }
+        let hidden = self.overlap
+            && now >= self.hold
+            && p.root_x > if self.hidden { 3 } else { WIDTH as i16 + 24 };
+        if hidden == self.hidden && hover == self.hover {
+            return Ok(());
+        }
+        let previous = self.hover;
+        self.hidden = hidden;
+        self.hover = hover;
+        for w in [previous, hover].into_iter().flatten() {
+            self.paint(x, w)?;
+        }
+        for m in &mut self.motion {
+            let g = x.c.get_geometry(m.w)?.reply()?;
+            m.left = g.x.into();
+            m.top = g.y.into();
+            m.fly = false;
+            if !hidden {
+                x.c.configure_window(m.w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+            }
+        }
+        self.since = now;
+        self.moving = true;
+        Ok(())
+    }
+
+    pub fn animate(&mut self, x: &X, now: Instant) -> Result<()> {
+        if !self.moving {
+            return Ok(());
+        }
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f32();
+        self.moving = false;
+        for (i, m) in self.motion.iter().enumerate() {
+            let dest = if self.hidden {
+                -i32::from(WIDTH) - 2
+            } else if self.hover == Some(m.w) {
+                20
+            } else {
+                10
+            };
+            let distance = (dest - m.left).abs();
+            let duration = if m.fly {
+                0.235
+            } else if distance <= 10 && m.top == m.target {
+                0.105
+            } else {
+                0.17
+            };
+            let delay = if distance > 100 && !m.fly {
+                i as f32 * 0.009
+            } else {
+                0.0
+            };
+            let t = ((elapsed - delay) / duration).clamp(0., 1.);
+            let ease = if m.fly {
+                t * t * (3. - 2. * t)
+            } else {
+                1. - (1. - t).powi(3)
+            };
+            let lerp = |a: i32, b: i32| a + ((b - a) as f32 * ease).round() as i32;
+            let arc = if m.fly {
+                (distance as f32 * 0.15).min(76.) * 4. * ease * (1. - ease)
+            } else {
+                0.
+            };
+            x.c.configure_window(
+                m.w,
+                &ConfigureWindowAux::new()
+                    .x(lerp(m.left, dest))
+                    .y(lerp(m.top, m.target) - arc.round() as i32),
+            )?;
+            self.moving |= t < 1.;
         }
         Ok(())
     }
@@ -275,8 +411,33 @@ impl Ui {
         let Some((_, id, title)) = self.cards.iter().find(|c| c.0 == w) else {
             return Ok(());
         };
+        // Compose offscreen so a hover change never flashes an empty frame.
+        let card = w;
+        let w = x.c.generate_id()?;
+        x.c.create_pixmap(24, w, x.root, WIDTH, HEIGHT)?;
+        let hover = self.hover == Some(card);
+        let edge = if hover { 0x90e7ff } else { 0x445470 };
         self.rect(x, w, (0, 0, WIDTH, HEIGHT), 0x171b26)?;
-        self.rect(x, w, (0, 0, 2, HEIGHT), 0x76ceff)?;
+        self.rect(x, w, (0, 0, WIDTH, 1), edge)?;
+        self.rect(x, w, (WIDTH as i16 - 1, 1, 1, HEIGHT - 1), edge)?;
+        self.rect(x, w, (0, HEIGHT as i16 - 1, WIDTH, 1), edge)?;
+        for i in 0..16u32 {
+            let top = i * u32::from(HEIGHT) / 16;
+            let bottom = (i + 1) * u32::from(HEIGHT) / 16;
+            let color = 0x5de4ff + i * 0x050000 - i * 0x000600;
+            self.rect(
+                x,
+                w,
+                (
+                    0,
+                    top as i16,
+                    if hover { 4 } else { 2 },
+                    (bottom - top) as u16,
+                ),
+                color,
+            )?;
+        }
+        self.rect(x, w, (9, 7, 156, 84), 0x394961)?;
         self.rect(x, w, (10, 8, 154, 82), 0x293449)?;
         if let Some(p) = self.images.get(id) {
             x.c.put_image(
@@ -305,9 +466,28 @@ impl Ui {
                 24,
                 pixels,
             )?;
-            self.label(x, w, 39, 107, title)
         } else {
-            self.label(x, w, 10, 107, title)
+            // A stable monogram for applications with no usable icon.
+            let palette = [0x3366a3, 0x29796f, 0x8553a6, 0xa84c63, 0x986229, 0x4855b5];
+            let key = title
+                .bytes()
+                .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+            let bg = palette[key % palette.len()];
+            self.rect(x, w, (9, 93, 22, 19), bg)?;
+            self.rect(x, w, (11, 91, 18, 23), bg)?;
+            let initial = title
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            x.c.change_gc(self.gc, &ChangeGCAux::new().background(bg))?;
+            self.label(x, w, 17, 107, &initial)?;
+            x.c.change_gc(self.gc, &ChangeGCAux::new().background(0x171b26))?;
         }
+        self.label(x, w, 39, 107, title)?;
+        x.c.copy_area(w, card, self.gc, 0, 0, 0, 0, WIDTH, HEIGHT)?;
+        x.c.free_pixmap(w)?;
+        Ok(())
     }
 }

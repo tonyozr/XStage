@@ -161,5 +161,6 @@ name = "xstage"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
+ "windows-sys",
  "x11rb",
 ]

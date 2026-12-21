@@ -11,3 +11,6 @@ ctrlc = { version = "3.4", features = ["termination"] }
 [features]
 default = []
 composite = ["x11rb/composite"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
