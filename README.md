@@ -100,7 +100,7 @@ The last choice is kept in `$XDG_STATE_HOME/xstage/enabled` (by default
 
 | Source | What it does |
 | --- | --- |
-| [`main.rs`](src/main.rs) | Event loop, the single instance per screen, commands between instances |
+| [`lib.rs`](src/lib.rs) | Event loop, the single instance per screen, commands between instances |
 | [`scenes.rs`](src/scenes.rs) | Scenes: groups, moves, and which windows XStage has minimized |
 | [`x.rs`](src/x.rs) | The X11 side: window list, properties, minimize, restore, focus |
 | [`ui.rs`](src/ui.rs) | Cards, tray icon and menu, drawn with core requests |
