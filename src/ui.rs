@@ -2,7 +2,7 @@
 //! corners and text are requests of the core protocol: the server draws
 //! them, PawShell's on the GPU and antialiased.
 use crate::{
-    Result, icon,
+    Result, accent, icon,
     picture::Picture,
     scenes::{Id, Scenes},
     shot::Canvas,
@@ -134,6 +134,8 @@ pub struct Ui {
     height: i32,
     hidden: bool,
     hover: Option<Id>,
+    /// The frame of the card under the pointer.
+    accent: u32,
     pub moving: bool,
     next_pointer: Instant,
     hold: Instant,
@@ -179,6 +181,7 @@ impl Ui {
             height: 0,
             hidden: false,
             hover: None,
+            accent: x.accent().unwrap_or(accent::DEFAULT),
             moving: false,
             next_pointer: Instant::now(),
             hold: Instant::now(),
@@ -201,6 +204,16 @@ impl Ui {
         };
         ui.rebuild(x)?;
         Ok(ui)
+    }
+    /// Takes a new accent colour over when it has changed.
+    pub fn follow_accent(&mut self, x: &X) -> Result<()> {
+        let accent = x.accent().unwrap_or(accent::DEFAULT);
+        if std::mem::replace(&mut self.accent, accent) != accent
+            && let Some(w) = self.hover
+        {
+            self.paint(x, w)?;
+        }
+        Ok(())
     }
     /// Makes the windows and the GC that depend on whether 32-bit windows
     /// are see-through. Cards come back with the next layout.
@@ -601,7 +614,7 @@ impl Ui {
         }
         // Also covers the steps the clip leaves at the corners.
         let (edge, pen) = if self.hover == Some(card.w) {
-            (0xff90e7ff, 2)
+            (0xff00_0000 | self.accent, 2)
         } else {
             (0xff59616f, 1)
         };

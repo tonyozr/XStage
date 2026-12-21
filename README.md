@@ -22,6 +22,8 @@ windows and those of X applications alike.
   rate.
 - **Out of the way**: the cards slide off when a window needs their place, and
   come back when the pointer touches the edge of the screen.
+- **Your accent colour** frames the card under the pointer, on PawShell. It
+  follows a change within a second.
 - **A tray icon** to turn it on and off. The last choice is remembered.
 - **Your windows come back**: turning XStage off or quitting restores what it
   minimized.
@@ -106,6 +108,7 @@ The last choice is kept in `$XDG_STATE_HOME/xstage/enabled` (by default
 | [`ui.rs`](src/ui.rs) | Cards, tray icon and menu, drawn with core requests |
 | [`shot.rs`](src/shot.rs), [`picture.rs`](src/picture.rs) | Pictures of windows, in the server or scaled here without RENDER |
 | [`reveal.rs`](src/reveal.rs), [`transition.rs`](src/transition.rs) | The flights, and hints for the window manager's own animation |
+| [`accent.rs`](src/accent.rs) | The accent colour, from XSETTINGS (`Paw/AccentColor`) |
 | [`icon.rs`](src/icon.rs), [`native.rs`](src/native.rs) | Application icons, and the few Win32 calls used on Windows |
 
 Windows are minimized with `WM_CHANGE_STATE` and restored by mapping them, on

@@ -22,6 +22,7 @@ x11rb::atom_manager! {
         _NET_WM_NAME, _NET_WM_ICON_GEOMETRY, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
         WM_PROTOCOLS, WM_TAKE_FOCUS,
         _NET_SYSTEM_TRAY_OPCODE, _XEMBED_INFO, _XSTAGE_CONTROL, _XSTAGE_ENABLED,
+        _XSETTINGS_SETTINGS,
     }
 }
 pub struct X {
@@ -32,6 +33,8 @@ pub struct X {
     pub tray: Atom,
     pub singleton: Atom,
     compositor: Atom,
+    /// Owned by who tells the look of the desktop.
+    settings: Atom,
     /// The 32-bit visual and its colormap.
     argb: Option<(Visualid, Colormap)>,
     /// Someone blends 32-bit windows with what is under them.
@@ -122,6 +125,7 @@ impl X {
         let tray = atom(format!("_NET_SYSTEM_TRAY_S{n}"))?;
         let singleton = atom(format!("_XSTAGE_S{n}"))?;
         let compositor = atom(format!("_NET_WM_CM_S{n}"))?;
+        let settings = atom(format!("_XSETTINGS_S{n}"))?;
         let visual = c.setup().roots[n]
             .allowed_depths
             .iter()
@@ -147,6 +151,7 @@ impl X {
             formats,
             presents,
             compositor,
+            settings,
             argb,
             blended: false,
             c: Rc::new(c),
@@ -170,6 +175,13 @@ impl X {
     }
     pub fn owner(&self, sel: Atom) -> Result<Id> {
         Ok(self.c.get_selection_owner(sel)?.reply()?.owner)
+    }
+    /// The desktop's accent colour, 0xRRGGBB, where it is told.
+    pub fn accent(&self) -> Option<u32> {
+        let owner = self.owner(self.settings).ok().filter(|w| *w != 0)?;
+        let name = self.a._XSETTINGS_SETTINGS;
+        let cookie = self.c.get_property(false, owner, name, name, 0, 65535);
+        crate::accent::find(&cookie.ok()?.reply().ok()?.value)
     }
     pub fn values(&self, w: Id, atom: Atom) -> Result<Vec<u32>> {
         let r = self

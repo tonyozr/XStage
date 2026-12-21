@@ -1,6 +1,7 @@
 //! XStage as a library, for programs that ship it: [`run`] is all of it.
 //! `main.rs` is the program on its own.
 
+mod accent;
 mod icon;
 #[cfg(windows)]
 mod native;
@@ -511,6 +512,7 @@ impl App {
                     std::mem::replace(&mut self.overlay, overlay).destroy(&self.x)?;
                     self.ui.rebuild(&self.x)?;
                 }
+                self.ui.follow_accent(&self.x)?;
                 self.ui.dock(&self.x)?;
                 check_tray = now + Duration::from_secs(1);
             }

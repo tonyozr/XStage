@@ -12,7 +12,7 @@ cargo test --locked
 ```
 
 The unit tests cover the geometry and timing of flights, picture scaling, card
-outlines, application labels, icon parsing, the relaunch interval and the scene
+outlines, application labels, icon parsing, the accent colour, the relaunch interval and the scene
 model: order, grouping, moves, the six-card limit and which windows XStage has
 minimized.
 
