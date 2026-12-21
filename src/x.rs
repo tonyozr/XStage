@@ -20,6 +20,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DOCK,
         _NET_WM_NAME, _NET_WM_ICON_GEOMETRY, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
+        WM_PROTOCOLS, WM_TAKE_FOCUS,
         _NET_SYSTEM_TRAY_OPCODE, _XEMBED_INFO, _XSTAGE_CONTROL, _XSTAGE_ENABLED,
     }
 }
@@ -309,6 +310,18 @@ impl X {
             .check()?;
         Ok(())
     }
+    /// Whether a window never has the keyboard focus (ICCCM's "No Input"),
+    /// as an on-screen keyboard: no scene of its own, it stays over them all.
+    fn no_input(&self, id: Id) -> bool {
+        let hints = self
+            .values(id, AtomEnum::WM_HINTS.into())
+            .unwrap_or_default();
+        matches!(hints[..], [flags, 0, ..] if flags & 1 != 0)
+            && !self
+                .values(id, self.a.WM_PROTOCOLS)
+                .unwrap_or_default()
+                .contains(&self.a.WM_TAKE_FOCUS)
+    }
     pub fn clients(&self) -> Result<Vec<Client>> {
         let a = &self.a;
         let desk = self.first(self.root, a._NET_CURRENT_DESKTOP);
@@ -328,7 +341,7 @@ impl X {
             let Ok(states) = self.values(id, a._NET_WM_STATE) else {
                 continue;
             };
-            if states.contains(&a._NET_WM_STATE_SKIP_TASKBAR) {
+            if states.contains(&a._NET_WM_STATE_SKIP_TASKBAR) || self.no_input(id) {
                 continue;
             }
             let class = self.text(id, AtomEnum::WM_CLASS.into());
@@ -373,12 +386,7 @@ impl X {
         })
     }
     pub fn hide(&self, id: Id) -> Result<()> {
-        if self.paw {
-            self.c.unmap_window(id)?.check()?;
-        } else {
-            self.send(self.root, id, self.a.WM_CHANGE_STATE, [3, 0, 0, 0, 0])?;
-        }
-        Ok(())
+        self.send(self.root, id, self.a.WM_CHANGE_STATE, [3, 0, 0, 0, 0])
     }
     pub fn show(&self, id: Id) -> Result<()> {
         self.c.map_window(id)?.check()?;

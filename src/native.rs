@@ -8,6 +8,7 @@ use windows_sys::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     UI::WindowsAndMessaging::*,
 };
+use x11rb::protocol::xproto::AtomEnum;
 
 struct Search {
     pid: u32,
@@ -43,6 +44,10 @@ unsafe extern "system" fn visit(hwnd: HWND, data: isize) -> i32 {
     }
 }
 fn lookup(x: &X, id: u32) -> Option<(HWND, u32)> {
+    // An X client's own window: its PID may be of another machine (WSL).
+    if !x.text(id, AtomEnum::WM_CLIENT_MACHINE.into()).is_empty() {
+        return None;
+    }
     let pid = x.first(id, x.a._NET_WM_PID)?;
     let title = x.text(id, x.a._NET_WM_NAME);
     if pid == 0 || title.is_empty() {

@@ -60,6 +60,8 @@ fn main() {
                     h: 400,
                 },
                 minimized: false,
+                takes_focus: true,
+                own: false,
             })
             .collect(),
     ))));
