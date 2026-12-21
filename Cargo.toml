@@ -2,6 +2,11 @@
 name = "xstage"
 version = "0.1.0"
 edition = "2024"
+description = "A stage manager for X11: groups windows into scenes and keeps the rest as cards at the edge of the screen"
+license = "MIT"
+repository = "https://github.com/tonyozr/XStage"
+readme = "README.md"
+keywords = ["x11", "window", "stage-manager", "desktop", "pawshell"]
 publish = false
 
 [dependencies]

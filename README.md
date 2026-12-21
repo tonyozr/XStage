@@ -1,46 +1,134 @@
 # XStage
 
-A standalone Rust experiment in porting [StageManager](https://github.com/tonyozr/StageManager) to X11. The same client runs against a Unix desktop or PawShell's embedded server. No changes to either upstream repository are required for the prototype.
+A stage manager for X11, written in Rust. It keeps the windows you work with on
+the screen and puts the rest aside as cards at the left edge. Click a card, and
+its windows fly to their places while the ones they replace fly to a card of
+their own.
 
-## Run
+XStage is one small program without a toolkit. It speaks the standard X11
+protocols (ICCCM, EWMH, XEmbed), so it runs next to an ordinary window manager.
+It also runs on Windows, on the X server built into
+[PawShell](https://github.com/tonyozr/PawShell), where it manages native
+windows and those of X applications alike.
 
-Use an isolated session first. XStage minimizes other applications as soon as it starts. On Unix, start an EWMH window manager such as Openbox. On Windows, launch from PawShell with the native-window X server enabled, inheriting its DISPLAY and XAUTHORITY. Avoid running the original manager simultaneously.
+## Features
+
+- **Scenes**: windows are grouped by application. Windows can be moved into the
+  current scene or split off into their own.
+- **Cards**: the six most recently used scenes, newest first, each with a
+  picture of its window and the icons of its applications.
+- **Animations on the server**: pictures of windows stay in the X server.
+  RENDER scales and fades them and Present paces the frames, at the display's
+  rate.
+- **Out of the way**: the cards slide off when a window needs their place, and
+  come back when the pointer touches the edge of the screen.
+- **A tray icon** to turn it on and off. The last choice is remembered.
+- **Your windows come back**: turning XStage off or quitting restores what it
+  minimized.
+
+## Requirements
+
+- Rust: the toolchain pinned in `rust-toolchain.toml`, which rustup installs by
+  itself.
+- **On Unix**: an X server and an EWMH window manager such as Openbox. A
+  compositor such as picom is recommended. Without one the cards have no
+  shadows and pictures of covered windows may be black.
+- **On Windows**: PawShell newer than v0.2.2, with its X server on
+  (`server = "auto"`, the default on Windows). Until the next release that means
+  a build of its `main` branch.
+
+XStage uses SHAPE, RENDER and Present where the server has them and works
+without. Scenes then switch without animation.
+
+## Install
 
 ```sh
-cargo build --locked
-cargo run --locked
+git clone https://github.com/tonyozr/XStage
+cd XStage
+cargo build --release --locked
 ```
 
-With a separate terminal on the same display, use the built executable.
+The program is `target/release/xstage`. Start it from your desktop session, on
+Windows from PawShell, so that it inherits `DISPLAY` and `XAUTHORITY`.
+
+XStage takes over at once: every window outside the current scene is minimized.
+Do not run it together with another stage manager.
+
+## Use
+
+| Action | Result |
+| --- | --- |
+| Click a card | Switch to that scene |
+| Drag a card into the screen | Bring its last window into the current scene |
+| Middle-click a card | Split the active window from its scene |
+| Minimize a window | It becomes the first card |
+| Move the pointer to the left edge | Show the cards while a window covers their place |
+| Click the tray icon | Turn XStage on or off |
+| Right-click the tray icon | Menu with toggle and quit |
+
+A new window joins the scene of its application, the current one first.
+
+### Command line
 
 ```sh
-target/debug/xstage --status
-target/debug/xstage --toggle
-target/debug/xstage --quit
+xstage            # start, or toggle the one that is running
+xstage --toggle   # toggle
+xstage --status   # print whether it is enabled
+xstage --quit     # restore the windows and quit
 ```
 
-* First start defaults to Enabled. A plain second launch sends a toggle to the existing process. Duplicate launches in the first 15 seconds of the resident process are ignored. Explicit toggles and clicks are immediate.
-* Left release on the tray icon toggles management. Its class stays XStage and the tooltip is exactly Enabled or Disabled. The icon is greyed out while disabled. Right click opens a minimal toggle and quit menu.
-* A disabled process stays resident. The next fresh start remembers the last preference in `$XDG_STATE_HOME/xstage/enabled` (default `~/.local/state/xstage/enabled`) or `%LOCALAPPDATA%\xstage\enabled`. XSTAGE_STATE_DIR can override the base directory for tests.
-* Click a thumbnail to switch groups. Its windows fly from the card to their places in 250 ms and those they replace fly to their own card, on the original's spring. The pictures stay 150 ms longer while the restored applications draw themselves, then dissolve into them. Without RENDER, pictures or bounds the windows are restored at once. A dragged card follows the pointer and goes back when it is not dropped. Drag a card more than 40 pixels to the right and past the strip to pull the last window into the current group. Middle-click a card to split the active window from its group. New windows join by WM_CLASS, preferring the active group.
-* The six most recently used inactive scenes appear on the left, newest first. Minimize a window normally to send it to the top of the strip. Windows minimized together in one scan stay grouped. Click the card to bring them back.
-* When a visible client overlaps the strip, the cards slide away. Move the pointer to the leftmost four pixels to reveal them. The strip stays open while hovering or dragging.
-* Disable or quit normally to restore the windows minimized by XStage. Windows already minimized by the user stay minimized unless picked. A forced kill or server disconnect can leave windows minimized. Restore them from the task switcher.
+A second plain start is ignored during the first 15 seconds, so that a session
+that starts XStage twice does not turn it off.
 
-## Design
+The last choice is kept in `$XDG_STATE_HOME/xstage/enabled` (by default
+`~/.local/state/xstage/enabled`), on Windows in `%LOCALAPPDATA%\xstage\enabled`.
+`XSTAGE_STATE_DIR` overrides the base directory.
 
-Rust 2024, x11rb and ctrlc. The default build uses core X11 requests, ICCCM, EWMH and XEmbed. On Windows with PawShell, a [native helper](src/native.rs) retrieves app icons and temporarily suppresses DWM transitions for windows uniquely matched by PID and title. For the optional standard Composite experiment, run `cargo run --features composite`. This path tries NameWindowPixmap for existing redirected windows, with GetImage as fallback. It never takes compositor ownership or redirects the root.
+## Limits
 
-* [Scene model](src/scenes.rs) tracks groups, transfers, active membership and windows minimized by the manager.
-* [X11 transport](src/x.rs) reads the client list, WM_CLASS, active XID and window state. The embedded server identifies itself by the vendor string PawShell. There, UnmapWindow, MapWindow and SetInputFocus are translated to native actions. On Xorg we send WM_CHANGE_STATE / IconicState to the WM, map to restore and request _NET_ACTIVE_WINDOW to focus.
-* [Presentation](src/ui.rs) follows the original's measures: previews within 150 × 100, but a constant gap of 24 between them, 30 px icons of all windows of a group on the lower left corner. Shadows (wide pens with round joins in translucent colours), frames, round corners and text are core protocol requests, so PawShell's server draws them on the GPU, antialiased. Icons are sent as images. The same code runs for both targets.
-* [Pictures of windows](src/shot.rs) stay in the server: copied there, then scaled, blended and faded by RENDER, which PawShell's server does on the GPU. An animation frame is a few small requests, and Present tells when to draw the next one, so it runs at the display's rate. A server without RENDER sends the pixels once for the card, [scaled](src/picture.rs) by the client, and nothing flies; without Present frames come every 16 ms.
-* Cards use the 32-bit visual where it is see-through: on PawShell's server, and on Xorg while a compositor owns `_NET_WM_CM_Sn`. Otherwise they are 24-bit windows cut to their outline with SHAPE, without a shadow. SHAPE, RENDER and Present are used where the server has them; none is required.
-* XStage uses only the display it is started on. In front of Xorg, PawShell's server gives it the native windows with their icons, pixels and restore geometry, so XStage needs no connection of its own to Xorg. This needs a PawShell server that passes `_NET_WM_ICON` and `_NET_WM_ICON_GEOMETRY` through.
-* [Host animation hints](src/transition.rs) temporarily point _NET_WM_ICON_GEOMETRY at the selected preview during X11 restoration. Window managers may ignore this hint. A forced kill during a transition can leave a temporary hint or DWM setting in place.
-* [Lifecycle](src/main.rs) owns a per-screen selection. Private XStage atom names carry control messages between two instances using the standard selection, property and ClientMessage mechanisms. The X server needs no XStage-specific code. WM_COMMAND contains the executable path alone for a normal relaunch.
-* [Integration evidence and gaps](TESTING.md) covers the test matrix and upstream changes to consider.
+- One monitor layout: XStage treats the screen as a whole and shows the cards at
+  its left edge.
+- The screen has to be 24-bit TrueColor.
+- Pictures on cards are not live. They are taken when a window appears, when it
+  becomes active and before it is minimized.
+- A window that was minimized before XStage started may have no picture until it
+  is shown.
+- If XStage is killed or loses the server, windows can stay minimized. Restore
+  them from the task switcher.
 
-## Scope
+## How it works
 
-This is a feasibility prototype. It uses a single screen, a 250 ms client scan, up to six cards and a 24-bit TrueColor root with BGRX image storage. The group shows the last window's snapshot and up to six icons. Grouping uses the original class. Screenshots remain in the server, in full resolution for the current group and the windows on cards. Windows already minimized at startup may lack a snapshot. Hidden windows do not update live. Manual minimization uses a cached snapshot, which may be stale. Fully covered windows may appear black without a compositor. No GPUI, global input hook, desktop icon policy, live window animation, drag from a native title bar, session installer or multi-monitor layout yet.
+| Source | What it does |
+| --- | --- |
+| [`main.rs`](src/main.rs) | Event loop, the single instance per screen, commands between instances |
+| [`scenes.rs`](src/scenes.rs) | Scenes: groups, moves, and which windows XStage has minimized |
+| [`x.rs`](src/x.rs) | The X11 side: window list, properties, minimize, restore, focus |
+| [`ui.rs`](src/ui.rs) | Cards, tray icon and menu, drawn with core requests |
+| [`shot.rs`](src/shot.rs), [`picture.rs`](src/picture.rs) | Pictures of windows, in the server or scaled here without RENDER |
+| [`reveal.rs`](src/reveal.rs), [`transition.rs`](src/transition.rs) | The flights, and hints for the window manager's own animation |
+| [`icon.rs`](src/icon.rs), [`native.rs`](src/native.rs) | Application icons, and the few Win32 calls used on Windows |
+
+Windows are minimized with `WM_CHANGE_STATE` and restored by mapping them, on
+every server. Windows that take no input focus, such as on-screen keyboards, are
+left alone. The X server needs no code specific to XStage.
+
+`cargo build --features composite` reads the backing pixmaps of windows on
+servers with the Composite extension and falls back to `GetImage`. It never
+redirects windows by itself.
+
+[TESTING.md](TESTING.md) tells how to run the tests and what they have covered.
+
+## Credits
+
+XStage began as a port of
+[StageManager](https://github.com/awaescher/StageManager), a stage manager for
+Windows by Andreas Wäscher, by way of
+[a fork of it](https://github.com/tonyozr/StageManager). The scene model, the
+measures of the cards and the feel of the animations come from there. The idea
+itself is Apple's
+[Stage Manager](https://support.apple.com/en-us/HT213315) in macOS. XStage is
+not affiliated with Apple.
+
+## License
+
+[MIT](LICENSE)

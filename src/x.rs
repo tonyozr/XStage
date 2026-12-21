@@ -443,13 +443,13 @@ impl X {
                 .ok()?;
             Some(pix)
         })();
-        #[cfg(not(feature = "composite"))]
-        let backing: Option<Pixmap> = None;
-        let preview = self.preview(backing.unwrap_or(id), &g);
+        #[cfg(feature = "composite")]
         if let Some(pix) = backing {
+            let preview = self.preview(pix, &g);
             self.c.free_pixmap(pix)?;
+            return preview;
         }
-        preview
+        self.preview(id, &g)
     }
     fn preview(&self, drawable: Id, g: &GetGeometryReply) -> Result<Preview> {
         let (w, h) = (g.width, g.height);
