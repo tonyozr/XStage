@@ -1,5 +1,6 @@
 //! PawShell's native windows have synthetic XIDs. Only touch an HWND
-//! when the PID and title supplied by the server identify a unique window.
+//! when the PID and title supplied by the server identify a unique window,
+//! or the process has just one.
 use crate::x::X;
 use std::ptr::null_mut;
 use windows_sys::Win32::{
@@ -12,6 +13,8 @@ struct Search {
     pid: u32,
     title: String,
     found: Option<HWND>,
+    /// All app windows of the process.
+    all: Vec<HWND>,
 }
 unsafe extern "system" fn visit(hwnd: HWND, data: isize) -> i32 {
     // EnumWindows calls synchronously with the pointer supplied by lookup.
@@ -24,9 +27,14 @@ unsafe extern "system" fn visit(hwnd: HWND, data: isize) -> i32 {
         }
         let mut buf = [0u16; 2048];
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if n > 0 && style & WS_EX_TOOLWINDOW == 0 {
+            search.all.push(hwnd);
+        }
         if String::from_utf16_lossy(&buf[..n as usize]) == search.title {
             if search.found.is_some() {
                 search.found = None;
+                search.all.clear();
                 return 0;
             }
             search.found = Some(hwnd);
@@ -44,11 +52,17 @@ fn lookup(x: &X, id: u32) -> Option<(HWND, u32)> {
         pid,
         title,
         found: None,
+        all: vec![],
     };
     unsafe {
         EnumWindows(Some(visit), (&mut search as *mut Search) as isize);
     }
-    Some((search.found?, pid))
+    // Some titles change all the time, as a terminal's with a spinner in it.
+    let only = match search.all[..] {
+        [hwnd] => Some(hwnd),
+        _ => None,
+    };
+    Some((search.found.or(only)?, pid))
 }
 
 pub struct Suppressed(HWND, u32);
@@ -57,10 +71,7 @@ impl Suppressed {
         let (hwnd, pid) = lookup(x, id)?;
         unsafe {
             let attr = DWMWA_TRANSITIONS_FORCEDISABLED as u32;
-            let mut old = 0i32;
-            if DwmGetWindowAttribute(hwnd, attr, (&mut old as *mut i32).cast(), 4) < 0 || old != 0 {
-                return None;
-            }
+            // It can only be set: reading it fails.
             if DwmSetWindowAttribute(hwnd, attr, (&1i32 as *const i32).cast(), 4) < 0 {
                 return None;
             }
@@ -85,7 +96,7 @@ impl Drop for Suppressed {
     }
 }
 
-pub fn icon(x: &X, id: u32) -> Option<Vec<u8>> {
+pub fn icon(x: &X, id: u32) -> Option<crate::picture::Picture> {
     let (hwnd, _) = lookup(x, id)?;
     unsafe {
         let mut handle = 0;
@@ -116,14 +127,39 @@ pub fn icon(x: &X, id: u32) -> Option<Vec<u8>> {
             return None;
         }
         // Borrow the application's HICON. Own only the drawing surface.
+        // Drawn on black and on white: the difference is what shines
+        // through, for icons with an alpha channel and with a mask alike.
+        let on = |back: u32| draw(handle as HICON, back);
+        let (black, white) = (on(0)?, on(0x00ff_ffff)?);
+        let mut words = vec![DRAWN as u32, DRAWN as u32];
+        words.extend(black.iter().zip(&white).map(|(b, w)| {
+            let a = 255 - ((w >> 8) & 255).saturating_sub((b >> 8) & 255);
+            let part = |shift: u32| {
+                (((b >> shift) & 255) * 255)
+                    .checked_div(a)
+                    .unwrap_or(0)
+                    .min(255)
+                    << shift
+            };
+            a << 24 | part(16) | part(8) | part(0)
+        }));
+        crate::icon::small(&words)
+    }
+}
+
+/// Twice the size shown, to be scaled smoothly.
+const DRAWN: usize = 64;
+
+unsafe fn draw(icon: HICON, back: u32) -> Option<Vec<u32>> {
+    unsafe {
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
             return None;
         }
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = 24;
-        info.bmiHeader.biHeight = -24;
+        info.bmiHeader.biWidth = DRAWN as i32;
+        info.bmiHeader.biHeight = -(DRAWN as i32);
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         let mut bits = null_mut();
@@ -133,16 +169,12 @@ pub fn icon(x: &X, id: u32) -> Option<Vec<u8>> {
             return None;
         }
         let old = SelectObject(dc, bmp);
-        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), 24 * 24);
-        pixels.fill(0xff171b26);
-        let ok = DrawIconEx(dc, 0, 0, handle as HICON, 24, 24, 0, null_mut(), DI_NORMAL);
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), DRAWN * DRAWN);
+        pixels.fill(back);
+        let size = DRAWN as i32;
+        let ok = DrawIconEx(dc, 0, 0, icon, size, size, 0, null_mut(), DI_NORMAL);
         GdiFlush();
-        let result = (ok != 0).then(|| {
-            pixels
-                .iter()
-                .flat_map(|p| (*p | 0xff000000).to_le_bytes())
-                .collect()
-        });
+        let result = (ok != 0).then(|| pixels.to_vec());
         SelectObject(dc, old);
         DeleteObject(bmp);
         DeleteDC(dc);

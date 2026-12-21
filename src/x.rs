@@ -1,9 +1,17 @@
 use crate::{
     Result,
+    picture::Picture,
     scenes::{Client, Id},
+    shot::{Formats, Shot},
 };
+use std::rc::Rc;
 use x11rb::{
-    connection::Connection, protocol::xproto::*, rust_connection::RustConnection,
+    connection::Connection,
+    protocol::{
+        present::{self, ConnectionExt as _},
+        xproto::*,
+    },
+    rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
 x11rb::atom_manager! {
@@ -16,12 +24,21 @@ x11rb::atom_manager! {
     }
 }
 pub struct X {
-    pub c: RustConnection,
+    pub c: Rc<RustConnection>,
     pub a: Atoms,
     pub root: Id,
     pub paw: bool,
     pub tray: Atom,
     pub singleton: Atom,
+    compositor: Atom,
+    /// The 32-bit visual and its colormap.
+    argb: Option<(Visualid, Colormap)>,
+    /// Someone blends 32-bit windows with what is under them.
+    pub blended: bool,
+    /// RENDER, where the server has it.
+    pub formats: Option<Formats>,
+    /// The server tells of frames (Present).
+    presents: bool,
 }
 fn app_label(class: &str, instance: &str, title: &str) -> String {
     for raw in [class, instance] {
@@ -103,14 +120,52 @@ impl X {
             |s: String| -> Result<u32> { Ok(c.intern_atom(false, s.as_bytes())?.reply()?.atom) };
         let tray = atom(format!("_NET_SYSTEM_TRAY_S{n}"))?;
         let singleton = atom(format!("_XSTAGE_S{n}"))?;
-        Ok(Self {
-            c,
+        let compositor = atom(format!("_NET_WM_CM_S{n}"))?;
+        let visual = c.setup().roots[n]
+            .allowed_depths
+            .iter()
+            .filter(|d| d.depth == 32)
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.class == VisualClass::TRUE_COLOR && v.red_mask == 0xff0000)
+            .map(|v| v.visual_id);
+        let argb = match visual {
+            Some(visual) => {
+                let map = c.generate_id()?;
+                c.create_colormap(ColormapAlloc::NONE, map, root, visual)?;
+                Some((visual, map))
+            }
+            None => None,
+        };
+        let formats = Formats::find(&c);
+        let presents = c
+            .query_extension(present::X11_EXTENSION_NAME.as_bytes())?
+            .reply()?
+            .present
+            && c.present_query_version(1, 0)?.reply().is_ok();
+        let mut x = Self {
+            formats,
+            presents,
+            compositor,
+            argb,
+            blended: false,
+            c: Rc::new(c),
             a,
             root,
             paw,
             tray,
             singleton,
-        })
+        };
+        x.check_compositor()?;
+        Ok(x)
+    }
+    /// Whether 32-bit windows are see-through now. True when that changed.
+    pub fn check_compositor(&mut self) -> Result<bool> {
+        let blended = self.argb.is_some() && (self.paw || self.owner(self.compositor)? != 0);
+        Ok(std::mem::replace(&mut self.blended, blended) != blended)
+    }
+    /// The depth cards are drawn at.
+    pub fn depth(&self) -> u8 {
+        if self.blended { 32 } else { 24 }
     }
     pub fn owner(&self, sel: Atom) -> Result<Id> {
         Ok(self.c.get_selection_owner(sel)?.reply()?.owner)
@@ -174,9 +229,35 @@ impl X {
         Ok(())
     }
     pub fn window(&self, width: u16, height: u16, popup: bool) -> Result<Id> {
+        self.create(width, height, popup, None)
+    }
+    /// A popup that is see-through where the server can do that.
+    pub fn card(&self, width: u16, height: u16) -> Result<Id> {
+        self.create(width, height, true, self.argb.filter(|_| self.blended))
+    }
+    fn create(
+        &self,
+        width: u16,
+        height: u16,
+        popup: bool,
+        argb: Option<(Visualid, Colormap)>,
+    ) -> Result<Id> {
         let w = self.c.generate_id()?;
+        let mut values = CreateWindowAux::new()
+            .override_redirect(u32::from(popup))
+            .background_pixel(if argb.is_some() { 0 } else { 0x171b26 })
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::STRUCTURE_NOTIFY,
+            );
+        if let Some((_, map)) = argb {
+            // Not the parent's depth: X wants both set.
+            values = values.border_pixel(0).colormap(map);
+        }
         self.c.create_window(
-            0,
+            argb.map_or(0, |_| 32),
             w,
             self.root,
             0,
@@ -185,17 +266,14 @@ impl X {
             height,
             0,
             WindowClass::INPUT_OUTPUT,
-            0,
-            &CreateWindowAux::new()
-                .override_redirect(u32::from(popup))
-                .background_pixel(0x171b26)
-                .event_mask(
-                    EventMask::EXPOSURE
-                        | EventMask::BUTTON_PRESS
-                        | EventMask::BUTTON_RELEASE
-                        | EventMask::STRUCTURE_NOTIFY,
-                ),
+            argb.map_or(0, |(visual, _)| visual),
+            &values,
         )?;
+        if popup && self.presents {
+            let id = self.c.generate_id()?;
+            let mask = present::EventMask::COMPLETE_NOTIFY;
+            self.c.present_select_input(id, w, mask)?;
+        }
         if popup {
             self.c.change_property32(
                 PropMode::REPLACE,
@@ -206,6 +284,14 @@ impl X {
             )?;
         }
         Ok(w)
+    }
+    /// Asks to be told of a popup's next frame, by a CompleteNotify. False
+    /// if the server cannot.
+    pub fn await_frame(&self, w: Id) -> Result<bool> {
+        if self.presents {
+            self.c.present_notify_msc(w, 0, 0, 1, 0)?;
+        }
+        Ok(self.presents)
     }
     pub fn send(&self, dest: Id, window: Id, atom: Atom, data: [u32; 5]) -> Result<()> {
         let mask = if dest == self.root {
@@ -319,15 +405,8 @@ impl X {
         {
             return Err("unsupported image geometry".into());
         }
-        let read = |drawable| -> Result<Vec<u8>> {
-            Ok(self
-                .c
-                .get_image(ImageFormat::Z_PIXMAP, drawable, 0, 0, w, h, u32::MAX)?
-                .reply()?
-                .data)
-        };
         #[cfg(feature = "composite")]
-        let from_pixmap = (|| -> Option<Vec<u8>> {
+        let backing = (|| -> Option<Pixmap> {
             use x11rb::protocol::composite::ConnectionExt as _;
             if self.paw
                 || !self
@@ -348,40 +427,81 @@ impl X {
                 .ok()?
                 .check()
                 .ok()?;
-            let result = read(pix).ok();
-            let _ = self.c.free_pixmap(pix);
-            result
+            Some(pix)
         })();
         #[cfg(not(feature = "composite"))]
-        let from_pixmap: Option<Vec<u8>> = None;
-        let data = match from_pixmap {
-            Some(bytes) => bytes,
-            None => read(id)?,
-        };
+        let backing: Option<Pixmap> = None;
+        let preview = self.preview(backing.unwrap_or(id), &g);
+        if let Some(pix) = backing {
+            self.c.free_pixmap(pix)?;
+        }
+        preview
+    }
+    fn preview(&self, drawable: Id, g: &GetGeometryReply) -> Result<Preview> {
+        let (w, h) = (g.width, g.height);
+        let (width, height) = crate::ui::fit(w.into(), h.into());
+        let size = (width as u16, height as u16);
+        if let Some(shot) = Shot::take(self, drawable, g)? {
+            return Ok(Preview {
+                size,
+                image: Image::Whole(Rc::new(shot)),
+            });
+        }
+        let data = self
+            .c
+            .get_image(ImageFormat::Z_PIXMAP, drawable, 0, 0, w, h, u32::MAX)?
+            .reply()?
+            .data;
         if data.len() != w as usize * h as usize * 4 {
             return Err("unsupported pixel format".into());
         }
-        let scale = (154. / w as f32).min(82. / h as f32);
-        let width = ((w as f32 * scale) as u16).max(1);
-        let height = ((h as f32 * scale) as u16).max(1);
-        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let p = 4
-                    * ((y * h as usize / height as usize) * w as usize
-                        + x * w as usize / width as usize);
-                pixels.extend_from_slice(&data[p..p + 4]);
-            }
-        }
+        let full = Picture {
+            width: w.into(),
+            height: h.into(),
+            // The fourth byte is undefined in 24-bit images.
+            pixels: data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u32::from_le_bytes(*p) | 0xff00_0000)
+                .collect(),
+        };
         Ok(Preview {
-            width,
-            height,
-            pixels,
+            size,
+            image: Image::Pixels(full.scaled(width, height)),
         })
     }
 }
+
+/// What a window showed when it was captured.
 pub struct Preview {
-    pub width: u16,
-    pub height: u16,
-    pub pixels: Vec<u8>,
+    /// As large as the card shows it.
+    pub size: (u16, u16),
+    pub image: Image,
+}
+pub enum Image {
+    /// All of it, for the animations between card and window. Only kept
+    /// where one can start.
+    Whole(Rc<Shot>),
+    /// As large as the card shows it.
+    Small(Shot),
+    /// The same, here: the server has no RENDER.
+    Pixels(Picture),
+}
+impl Preview {
+    pub fn whole(&self) -> Option<Rc<Shot>> {
+        match &self.image {
+            Image::Whole(shot) => Some(shot.clone()),
+            _ => None,
+        }
+    }
+    /// Lets the whole picture go: it is large.
+    pub fn reduce(&mut self, x: &X) -> Result<()> {
+        if let Image::Whole(shot) = &self.image
+            && let Some(small) = shot.reduced(x, self.size.0, self.size.1)?
+        {
+            self.image = Image::Small(small);
+        }
+        Ok(())
+    }
 }

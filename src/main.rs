@@ -2,13 +2,16 @@
 mod icon;
 #[cfg(windows)]
 mod native;
+mod picture;
 mod reveal;
 mod scenes;
+mod shot;
 mod transition;
 mod ui;
 mod x;
 use scenes::{Id, Scenes};
 use std::{
+    collections::VecDeque,
     env, fs,
     path::PathBuf,
     sync::{
@@ -58,10 +61,16 @@ struct App {
     transitions: transition::Transitions,
     reveal: Option<reveal::Reveal>,
     overlay: reveal::Overlay,
+    leaving: Option<reveal::Leaving>,
+    trail: reveal::Overlay,
     started: Instant,
     path: PathBuf,
     settle: Instant,
     desk: Option<u32>,
+    /// The frame asked for is there: time for the next.
+    frame: bool,
+    /// Came in while something else was waited for.
+    pending: VecDeque<Event>,
 }
 impl App {
     fn publish(&self) -> Result<()> {
@@ -86,6 +95,7 @@ impl App {
         if self.reveal.take().is_some() {
             self.overlay.park(&self.x)?;
         }
+        self.finish_leaving()?;
         self.restore();
         self.scenes = Scenes::default();
         self.ui.images.clear();
@@ -123,13 +133,160 @@ impl App {
         }
         self.settle = Instant::now() + Duration::from_millis(155);
     }
-    fn finish_reveal(&mut self) -> Result<()> {
-        if let Some(mut r) = self.reveal.take() {
-            for &id in &r.incoming {
-                self.transitions.prepare(&self.x, id, Some(r.from));
+    /// Shows the windows the picture on its way stands for.
+    fn show_revealed(&mut self) {
+        if let Some(r) = &mut self.reveal
+            && r.shown.is_none()
+        {
+            r.shown = Some(Instant::now());
+            let (from, target, time) = (r.from, r.target, r.time);
+            let incoming = std::mem::take(&mut r.incoming);
+            for &id in &incoming {
+                self.transitions.prepare(&self.x, id, Some(from));
             }
-            self.show(std::mem::take(&mut r.incoming), Some(r.target), r.time);
+            self.show(incoming, Some(target), time);
+        }
+    }
+    fn finish_reveal(&mut self) -> Result<()> {
+        self.show_revealed();
+        if self.reveal.take().is_some() {
             self.overlay.park(&self.x)?;
+        }
+        Ok(())
+    }
+    fn finish_leaving(&mut self) -> Result<()> {
+        self.ui.land(&self.x)?;
+        if self.leaving.take().is_some() {
+            self.trail.park(&self.x)?;
+        }
+        Ok(())
+    }
+    /// The next frame of the pictures on their way.
+    fn fly(&mut self) -> Result<()> {
+        use reveal::{Leaving, Reveal};
+        if let Some(l) = &mut self.leaving {
+            let gone = match l.landed {
+                None => {
+                    if l.flight.draw(&self.x, &mut self.trail).unwrap_or(true) {
+                        l.landed = Some(Instant::now());
+                        self.ui.land(&self.x)?;
+                    }
+                    false
+                }
+                Some(at) => (l.flight).arrived(&self.x, &mut self.trail, at, Leaving::HOLD)?,
+            };
+            if gone {
+                self.finish_leaving()?;
+            }
+        }
+        if let Some(r) = &mut self.reveal {
+            let gone = match r.shown {
+                None => {
+                    if r.flight.draw(&self.x, &mut self.overlay).unwrap_or(true) {
+                        self.show_revealed();
+                    }
+                    false
+                }
+                Some(at) => (r.flight).arrived(&self.x, &mut self.overlay, at, Reveal::HOLD)?,
+            };
+            if gone {
+                self.finish_reveal()?;
+            } else if self.reveal.as_ref().is_some_and(|r| r.shown.is_some()) {
+                self.overlay.raise(&self.x)?;
+            }
+        }
+        Ok(())
+    }
+    /// Whose frames the animation that runs now goes by.
+    fn moving(&self) -> Option<Id> {
+        if self.reveal.is_some() {
+            Some(self.overlay.window)
+        } else if self.leaving.is_some() {
+            Some(self.trail.window)
+        } else if self.ui.moving || self.ui.drag.is_some() {
+            self.ui.cards.first().map(|c| c.w)
+        } else {
+            None
+        }
+    }
+    /// Handles what came in. False to quit.
+    fn events(&mut self) -> Result<bool> {
+        while let Some(e) = match self.pending.pop_front() {
+            Some(e) => Some(e),
+            None => self.x.c.poll_for_event()?,
+        } {
+            if !self.event(e)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// Waits for the display's next frame while something moves, else a
+    /// little. False to quit.
+    fn rest(&mut self, since: Instant) -> Result<bool> {
+        let tick = Duration::from_millis(16);
+        self.frame = false;
+        let told = match self.moving() {
+            Some(w) => self.x.await_frame(w)?,
+            None => false,
+        };
+        self.x.c.flush()?;
+        if !told {
+            thread::sleep(tick.saturating_sub(since.elapsed()));
+            return self.events();
+        }
+        // Frames of windows off the screen may not come.
+        while !self.frame && since.elapsed() < tick * 2 {
+            thread::sleep(Duration::from_micros(500));
+            if !self.events()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// Waits until what was drawn in a popup is on the screen.
+    fn seen(&mut self, w: Id) -> Result<()> {
+        // The frame that begins next has it, and is shown by the second one
+        // after that.
+        for _ in 0..3 {
+            let told = self.x.await_frame(w)?;
+            self.x.c.flush()?;
+            if !told {
+                thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_millis(30) {
+                match self.x.c.poll_for_event()? {
+                    Some(Event::PresentCompleteNotify(e)) if e.window == w => break,
+                    Some(e) => self.pending.push_back(e),
+                    None => thread::sleep(Duration::from_micros(500)),
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Covers the windows about to go with their pictures. Where those fly
+    /// is only known once there is a card.
+    fn leave(&mut self, gone: &[Id]) -> Result<()> {
+        let cards = self.scenes.cards();
+        let Some((id, _, group)) = cards.iter().find(|c| gone.contains(&c.0)) else {
+            return Ok(());
+        };
+        let id = *id;
+        let group: Vec<Id> = (group.iter().copied())
+            .filter(|w| gone.contains(w))
+            .collect();
+        if let Some(mut flight) = reveal::Flight::new(&self.ui, &group)
+            && flight.draw(&self.x, &mut self.trail).is_ok()
+        {
+            self.ui.awaited = Some(id);
+            self.leaving = Some(reveal::Leaving {
+                flight,
+                id,
+                landed: None,
+            });
+            self.seen(self.trail.window)?;
         }
         Ok(())
     }
@@ -172,7 +329,7 @@ impl App {
             .filter(|w| !w.hidden && !hide.contains(&w.id))
         {
             if let Ok(r) = self.x.bounds(w.id) {
-                self.ui.overlap |= i32::from(r.x) < i32::from(ui::WIDTH) + 10
+                self.ui.overlap |= i32::from(r.x) < i32::from(ui::EDGE) + 10
                     && i32::from(r.x) + i32::from(r.width) > 0;
                 self.ui.bounds.insert(w.id, r);
             }
@@ -194,6 +351,8 @@ impl App {
                 self.ui.images.insert(id, p);
             }
         }
+        self.finish_leaving()?;
+        self.leave(&flights)?;
         for id in hide {
             self.transitions.prepare(&self.x, id, None);
             if self.x.hide(id).is_ok() {
@@ -201,14 +360,41 @@ impl App {
             }
         }
         if let Some(id) = explicit.filter(|id| show.contains(id))
-            && let Ok(Some(mut r)) = reveal::Reveal::start(&self.x, &self.ui, id, time)
+            && let Some(from) = self.ui.slot(id)
+            && let Some(mut flight) = {
+                let mut group = show.clone();
+                group.sort_by_key(|w| *w == id);
+                reveal::Flight::new(&self.ui, &group)
+            }
         {
-            r.incoming = show;
-            self.reveal = Some(r);
+            flight.enter(from);
+            self.reveal = Some(reveal::Reveal {
+                flight,
+                from,
+                target: id,
+                time,
+                incoming: show,
+                shown: None,
+            });
         } else if changed || explicit.is_some() {
             self.show(show, explicit, time);
         }
         self.ui.layout(&self.x, &self.scenes, &flights)?;
+        if let Some(l) = &mut self.leaving {
+            match self.ui.slot(l.id) {
+                Some(slot) => l.flight.leave(slot),
+                None => self.finish_leaving()?,
+            }
+        }
+        // Whole pictures are large: kept only for what may fly next.
+        let current = self.scenes.current();
+        for (id, p) in &mut self.ui.images {
+            if self.scenes.index(*id) != current
+                && self.ui.cards.iter().all(|c| !c.group.contains(id))
+            {
+                p.reduce(&self.x)?;
+            }
+        }
         self.x.c.flush()?;
         Ok(())
     }
@@ -229,10 +415,15 @@ impl App {
             }
             Event::SelectionClear(e) if e.selection == self.x.singleton => return Ok(false),
             Event::DestroyNotify(e) if e.window == self.ui.icon => self.ui.icon = 0,
+            Event::PresentCompleteNotify(_) => self.frame = true,
             Event::Expose(e) if e.count == 0 => self.ui.paint(&self.x, e.window)?,
             Event::ButtonPress(e) if e.detail == 1 => {
-                if let Some(&(_, id, _)) = self.ui.cards.iter().find(|c| c.0 == e.event) {
-                    self.ui.drag = Some((id, e.root_x, e.root_y));
+                if let Some(card) = self.ui.cards.iter().find(|c| c.w == e.event) {
+                    self.ui.drag = Some(ui::Drag {
+                        id: card.id,
+                        x: e.root_x,
+                        y: e.root_y,
+                    });
                 }
             }
             Event::ButtonRelease(e) if e.event == self.ui.icon => match e.detail {
@@ -246,7 +437,7 @@ impl App {
             Event::ButtonRelease(e) if e.event == self.ui.menu => {
                 self.ui.close_menu(&self.x)?;
                 if e.detail == 1 {
-                    if e.event_y >= 29 {
+                    if e.event_y >= ui::MENU_SPLIT {
                         return Ok(false);
                     }
                     self.toggle()?;
@@ -256,13 +447,17 @@ impl App {
                 self.ui.close_menu(&self.x)?;
                 self.finish_reveal()?;
                 if e.detail == 1
-                    && let Some((id, x, _)) = self.ui.drag.take()
+                    && let Some(drag) = self.ui.drag.take()
                 {
-                    if e.root_x.saturating_sub(x) > 40 && e.root_x > ui::WIDTH as i16 + 10 {
-                        self.scenes.pull(id);
+                    if e.root_x.saturating_sub(drag.x) > 40 && e.root_x > ui::WIDTH as i16 {
+                        self.scenes.pull(drag.id);
+                    } else if drag.moved(e.root_x, e.root_y) {
+                        // Neither a click nor a drop: the card goes back.
+                        self.ui.settle(&self.x)?;
+                        return Ok(true);
                     }
-                    self.refresh(Some(id), e.time)?;
-                } else if e.detail == 2 && self.ui.cards.iter().any(|c| c.0 == e.event) {
+                    self.refresh(Some(drag.id), e.time)?;
+                } else if e.detail == 2 && self.ui.cards.iter().any(|c| c.w == e.event) {
                     self.scenes.split();
                     self.refresh(self.scenes.active, e.time)?;
                 }
@@ -280,32 +475,36 @@ impl App {
         let mut next = Instant::now();
         let mut check_tray = Instant::now() + Duration::from_secs(1);
         while !stop.load(Ordering::Relaxed) {
-            while let Some(e) = self.x.c.poll_for_event()? {
-                if !self.event(e)? {
-                    return Ok(());
-                }
+            if !self.events()? {
+                return Ok(());
             }
             let now = Instant::now();
             self.transitions.cleanup(&self.x, false);
-            if self.reveal.is_none() && now >= next && now >= self.settle && self.ui.drag.is_none()
-            {
+            let still = self.reveal.is_none() && self.leaving.is_none() && self.ui.drag.is_none();
+            if still && now >= next && now >= self.settle {
                 self.refresh(None, 0)?;
                 next = Instant::now() + Duration::from_millis(250);
             }
             let frame = Instant::now();
             self.ui.pointer(&self.x, frame)?;
             self.ui.animate(&self.x, frame)?;
-            if let Some(r) = &mut self.reveal
-                && r.draw(&self.x, &self.ui, &self.overlay).unwrap_or(true)
-            {
-                self.finish_reveal()?;
-            }
+            self.fly()?;
             if now >= check_tray {
+                if self.x.check_compositor()? {
+                    self.finish_leaving()?;
+                    self.finish_reveal()?;
+                    let trail = reveal::Overlay::new(&self.x, "XStage trail")?;
+                    std::mem::replace(&mut self.trail, trail).destroy(&self.x)?;
+                    let overlay = reveal::Overlay::new(&self.x, "XStage reveal")?;
+                    std::mem::replace(&mut self.overlay, overlay).destroy(&self.x)?;
+                    self.ui.rebuild(&self.x)?;
+                }
                 self.ui.dock(&self.x)?;
                 check_tray = now + Duration::from_secs(1);
             }
-            self.x.c.flush()?;
-            thread::sleep(Duration::from_millis(16).saturating_sub(frame.elapsed()));
+            if !self.rest(frame)? {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -365,7 +564,8 @@ fn main() -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let ui = Ui::new(&x, saved)?;
-    let overlay = reveal::Overlay::new(&x)?;
+    let trail = reveal::Overlay::new(&x, "XStage trail")?;
+    let overlay = reveal::Overlay::new(&x, "XStage reveal")?;
     let mut app = App {
         x,
         ui,
@@ -374,10 +574,14 @@ fn main() -> Result<()> {
         transitions: Default::default(),
         reveal: None,
         overlay,
+        leaving: None,
+        trail,
         started,
         path,
         settle: started,
         desk: None,
+        frame: false,
+        pending: VecDeque::new(),
     };
     if command == TOGGLE {
         app.toggle()?;

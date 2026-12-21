@@ -126,7 +126,8 @@ impl Scenes {
             self.groups.insert(i + 1, vec![id]);
         }
     }
-    pub fn cards(&self) -> Vec<(Id, String)> {
+    /// The window each card shows, its label and all windows of its group.
+    pub fn cards(&self) -> Vec<(Id, String, Vec<Id>)> {
         self.groups
             .iter()
             .enumerate()
@@ -134,14 +135,7 @@ impl Scenes {
             .take(6)
             .map(|(_, g)| {
                 let w = *g.last().unwrap();
-                (
-                    w,
-                    if g.len() > 1 {
-                        format!("{}  +{}", self.labels[&w], g.len() - 1)
-                    } else {
-                        self.labels[&w].clone()
-                    },
-                )
+                (w, self.labels[&w].clone(), g.clone())
             })
             .collect()
     }
@@ -248,6 +242,6 @@ mod tests {
             [7, 2, 9, 1, 4, 5]
         );
         assert_eq!(s.cards().len(), 6);
-        assert!(s.cards().iter().all(|(id, _)| *id != 3));
+        assert!(s.cards().iter().all(|(id, ..)| *id != 3));
     }
 }

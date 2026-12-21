@@ -1,209 +1,337 @@
-//! Expand a cached preview without changing the client's geometry or WM state.
+//! Fly the pictures of a scene's windows between its card and their places
+//! on the screen, without changing the clients' geometry or WM state.
 use crate::{
     Result,
     scenes::Id,
-    ui::{Ui, WIDTH},
-    x::{Preview, X},
+    shot::{Canvas, Shot},
+    ui::Ui,
+    x::X,
 };
-use std::time::Instant;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use x11rb::{
-    connection::{Connection, RequestConnection},
-    protocol::xproto::*,
+    connection::RequestConnection,
+    protocol::{render::PictOp, xproto::*},
 };
 
-/// The window previews expand in. It stays mapped off the screen between
-/// reveals: PawShell's server opens a host window for each one mapped, which
+/// A window pictures fly in. It stays mapped off the screen between
+/// flights: PawShell's server opens a host window for each one mapped, which
 /// takes most of an animation's time.
 pub struct Overlay {
-    window: Id,
-    gc: Gcontext,
+    pub window: Id,
+    /// None without RENDER: then nothing flies.
+    canvas: Option<Canvas>,
+    depth: u8,
+    size: (u16, u16),
+    away: bool,
 }
 
 const AWAY: i32 = -32000;
 
 impl Overlay {
-    pub fn new(x: &X) -> Result<Self> {
-        let window = x.window(1, 1, true)?;
-        x.identify(window, "XStage reveal")?;
-        let gc = x.c.generate_id()?;
-        x.c.create_gc(gc, window, &CreateGCAux::new().graphics_exposures(0))?;
-        let overlay = Self { window, gc };
+    pub fn new(x: &X, title: &str) -> Result<Self> {
+        let window = x.card(1, 1)?;
+        x.identify(window, title)?;
+        let depth = x.depth();
+        if depth == 32 {
+            use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
+            if x.c
+                .extension_information(shape::X11_EXTENSION_NAME)?
+                .is_some()
+            {
+                // Clicks go to what is under it.
+                let order = ClipOrdering::UNSORTED;
+                x.c.shape_rectangles(SO::SET, SK::INPUT, order, window, 0, 0, &[])?;
+            }
+        } else {
+            // Growing must not flash the background before the next frame.
+            let bare = ChangeWindowAttributesAux::new().background_pixmap(x11rb::NONE);
+            x.c.change_window_attributes(window, &bare)?;
+        }
+        let mut overlay = Self {
+            window,
+            canvas: Canvas::new(x, window, depth)?,
+            depth,
+            size: (1, 1),
+            away: false,
+        };
+        overlay.fit(x)?;
         overlay.park(x)?;
         x.c.map_window(window)?;
         Ok(overlay)
     }
 
-    pub fn park(&self, x: &X) -> Result<()> {
-        let away = ConfigureWindowAux::new().x(AWAY).y(AWAY).width(1).height(1);
-        x.c.configure_window(self.window, &away)?;
-        x.c.flush()?;
+    pub fn destroy(self, x: &X) -> Result<()> {
+        drop(self.canvas);
+        x.c.destroy_window(self.window)?;
         Ok(())
     }
-}
 
-pub struct Reveal {
-    pub target: Id,
-    pub time: u32,
-    pub incoming: Vec<Id>,
-    pub from: Rectangle,
-    to: Rectangle,
-    started: Instant,
-    pixels: Vec<u8>,
-}
-
-fn frame(from: Rectangle, to: Rectangle, t: f32) -> Rectangle {
-    let ease = 1. - (1. - t).powi(3);
-    let mix = |a: f32, b: f32| (a + (b - a) * ease).round();
-    let arc = 4. * ease * (1. - ease) * ((to.x as f32 - from.x as f32).abs() * 0.11).min(64.);
-    Rectangle {
-        x: mix(from.x.into(), to.x.into()) as i16,
-        y: (mix(from.y.into(), to.y.into()) - arc) as i16,
-        width: mix(from.width.into(), to.width.into()) as u16,
-        height: mix(from.height.into(), to.height.into()) as u16,
-    }
-}
-
-impl Reveal {
-    pub fn start(x: &X, ui: &Ui, target: Id, time: u32) -> Result<Option<Self>> {
-        let (Some(&(card, _, _)), Some(p), Some(&to)) = (
-            ui.cards.iter().find(|c| c.1 == target),
-            ui.images.get(&target),
-            ui.bounds.get(&target),
-        ) else {
-            return Ok(None);
-        };
-        if to.width == 0
-            || to.height == 0
-            || u32::from(to.width) * u32::from(to.height) > 16_000_000
-            || usize::from(to.width) * 4 + 32 > x.c.maximum_request_bytes()
-            || to.height > i16::MAX as u16
-        {
-            return Ok(None);
+    /// See-through, it is as large as the screen and pictures move within
+    /// it: a host resizes windows a frame or so later than it paints them,
+    /// which shows as an edge along a picture that shrinks.
+    fn fit(&mut self, x: &X) -> Result<()> {
+        if self.depth == 32 {
+            let root = x.c.get_geometry(x.root)?.reply()?;
+            if self.size != (root.width, root.height) {
+                self.size = (root.width, root.height);
+                let size = ConfigureWindowAux::new()
+                    .width(u32::from(root.width))
+                    .height(u32::from(root.height));
+                x.c.configure_window(self.window, &size)?;
+            }
         }
-        let g = x.c.get_geometry(card)?.reply()?;
-        let from = Rectangle {
-            x: g.x.saturating_add(((WIDTH - p.width) / 2) as i16),
-            y: g.y.saturating_add((8 + (82 - p.height) / 2) as i16),
-            width: p.width,
-            height: p.height,
-        };
-        Ok(Some(Self {
-            target,
-            time,
-            incoming: vec![],
-            from,
-            to,
-            started: Instant::now(),
-            pixels: vec![],
-        }))
+        Ok(())
     }
 
-    pub fn draw(&mut self, x: &X, ui: &Ui, overlay: &Overlay) -> Result<bool> {
-        let t = self.started.elapsed().as_secs_f32() / 0.19;
-        if t >= 1. {
-            return Ok(true);
+    pub fn park(&mut self, x: &X) -> Result<()> {
+        if self.depth == 32 {
+            x.c.clear_area(false, self.window, 0, 0, 0, 0)?;
         }
-        let Some(p) = ui.images.get(&self.target) else {
-            return Ok(true);
+        let mut away = ConfigureWindowAux::new().x(AWAY).y(AWAY);
+        if self.depth != 32 {
+            away = away.width(1).height(1);
+        }
+        x.c.configure_window(self.window, &away)?;
+        self.away = true;
+        Ok(())
+    }
+
+    pub fn raise(&self, x: &X) -> Result<()> {
+        let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+        x.c.configure_window(self.window, &above)?;
+        Ok(())
+    }
+
+    /// Puts pictures on the screen, bottom to top, in place of those before.
+    fn show(&mut self, x: &X, pictures: &[(&Shot, Rectangle)], opacity: f32) -> Result<()> {
+        let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+        if self.depth == 32 && self.away {
+            self.fit(x)?;
+        }
+        let Some(canvas) = &self.canvas else {
+            return Ok(());
         };
-        let r = frame(self.from, self.to, t);
-        let stride = usize::from(r.width) * 4;
-        let rows = (x.c.maximum_request_bytes() - 32) / stride;
-        let pix = x.c.generate_id()?;
-        x.c.create_pixmap(24, pix, x.root, r.width, r.height)?;
-        scale(p, r.width, r.height, &mut self.pixels);
-        for (i, data) in self.pixels.chunks(rows * stride).enumerate() {
-            x.c.put_image(
-                ImageFormat::Z_PIXMAP,
-                pix,
-                overlay.gc,
-                r.width,
-                (data.len() / stride) as u16,
-                0,
-                (i * rows) as i16,
-                0,
-                24,
-                data,
-            )?;
-        }
-        x.c.configure_window(
-            overlay.window,
-            &ConfigureWindowAux::new()
+        let area = |width, height| Rectangle {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        if self.depth == 32 {
+            // The first one also wipes away the frame before, at once.
+            let all = area(self.size.0, self.size.1);
+            for (i, &(shot, r)) in pictures.iter().enumerate() {
+                let (op, area) = match i {
+                    0 => (PictOp::SRC, all),
+                    _ => (PictOp::OVER, r),
+                };
+                shot.draw(x, canvas, op, r, area, opacity)?;
+            }
+            if self.away {
+                x.c.configure_window(self.window, &above.x(0).y(0))?;
+            }
+        } else if let Some(&(shot, r)) = pictures.last() {
+            // Opaque: as large as the picture, so there is just one.
+            let place = above
                 .x(i32::from(r.x))
                 .y(i32::from(r.y))
                 .width(u32::from(r.width))
-                .height(u32::from(r.height))
-                .stack_mode(StackMode::ABOVE),
-        )?;
-        x.c.copy_area(
-            pix,
-            overlay.window,
-            overlay.gc,
-            0,
-            0,
-            0,
-            0,
-            r.width,
-            r.height,
-        )?;
-        x.c.free_pixmap(pix)?;
-        x.c.flush()?;
-        Ok(false)
+                .height(u32::from(r.height));
+            x.c.configure_window(self.window, &place)?;
+            let all = area(r.width, r.height);
+            shot.draw(x, canvas, PictOp::SRC, all, all, 1.)?;
+        }
+        self.away = false;
+        Ok(())
+    }
+
+    /// Whether pictures can go little by little.
+    fn fades(&self) -> bool {
+        self.depth == 32
     }
 }
 
-// Most rows repeat as the preview grows. Copy them as contiguous spans.
-fn scale(p: &Preview, width: u16, height: u16, out: &mut Vec<u8>) {
-    let w = usize::from(width);
-    let h = usize::from(height);
-    let sw = usize::from(p.width);
-    out.clear();
-    out.reserve(w * h * 4);
-    let mut last = None;
-    for y in 0..h {
-        let row = y * usize::from(p.height) / h;
-        if last == Some(row) {
-            out.extend_from_within(out.len() - w * 4..);
+/// How far a spring that does not overshoot has got, `t` seconds after it
+/// was let go: the original's windows move so.
+fn spring(t: f32) -> f32 {
+    let t = 32. * t;
+    1. - (1. + t) * (-t).exp()
+}
+
+/// A window's picture between two places.
+struct Part {
+    from: Rectangle,
+    to: Rectangle,
+    shot: Rc<Shot>,
+}
+
+/// The pictures of a scene's windows, bottom to top.
+pub struct Flight {
+    parts: Vec<Part>,
+    /// From when the first frame was on the screen: that one takes longer,
+    /// and the pictures must not jump ahead for it.
+    started: Option<Instant>,
+    drawn: bool,
+}
+
+const DURATION: Duration = Duration::from_millis(250);
+/// How long a picture that has arrived takes to go.
+const FADE: Duration = Duration::from_millis(170);
+
+fn frame(from: Rectangle, to: Rectangle, ease: f32) -> Rectangle {
+    let mix = |a: f32, b: f32| (a + (b - a) * ease).round();
+    Rectangle {
+        x: mix(from.x.into(), to.x.into()) as i16,
+        y: mix(from.y.into(), to.y.into()) as i16,
+        width: mix(from.width.into(), to.width.into()).max(1.) as u16,
+        height: mix(from.height.into(), to.height.into()).max(1.) as u16,
+    }
+}
+
+/// Where a window's picture is within the place of its scene's preview.
+fn within(slot: Rectangle, shot: &Shot) -> Rectangle {
+    let (w, h) = crate::ui::fit(shot.width.into(), shot.height.into());
+    let (width, height) = ((w as u16).min(slot.width), (h as u16).min(slot.height));
+    Rectangle {
+        x: slot.x + ((slot.width - width) / 2) as i16,
+        y: slot.y + ((slot.height - height) / 2) as i16,
+        width,
+        height,
+    }
+}
+
+impl Flight {
+    /// Of windows that are where they were last seen, bottom to top.
+    /// None without a whole picture: a card's small one enlarged to a
+    /// window is a blur, so there is rather no animation.
+    pub fn new(ui: &Ui, windows: &[Id]) -> Option<Self> {
+        let part = |id: &Id| {
+            let at = *ui.bounds.get(id)?;
+            let shot = ui.images.get(id)?.whole()?;
+            Some(Part {
+                from: at,
+                to: at,
+                shot,
+            })
+        };
+        let parts: Vec<Part> = windows.iter().filter_map(part).collect();
+        (!parts.is_empty()).then(|| Self {
+            parts,
+            started: None,
+            drawn: false,
+        })
+    }
+
+    /// Sends the pictures from a card to where they are now.
+    pub fn enter(&mut self, slot: Rectangle) {
+        for p in &mut self.parts {
+            p.from = within(slot, &p.shot);
+        }
+    }
+
+    /// Sends the pictures to a card, from the start.
+    pub fn leave(&mut self, slot: Rectangle) {
+        for p in &mut self.parts {
+            p.to = within(slot, &p.shot);
+        }
+        self.started = None;
+        self.drawn = false;
+    }
+
+    fn show(&self, x: &X, overlay: &mut Overlay, ease: f32, opacity: f32) -> Result<()> {
+        let at = |p: &Part| frame(p.from, p.to, ease);
+        let pictures: Vec<_> = self.parts.iter().map(|p| (&*p.shot, at(p))).collect();
+        overlay.show(x, &pictures, opacity)
+    }
+
+    /// Draws the pictures where they are now. True once they have arrived.
+    pub fn draw(&mut self, x: &X, overlay: &mut Overlay) -> Result<bool> {
+        if !self.drawn {
+            self.drawn = true;
+            self.show(x, overlay, 0., 1.)?;
+            return Ok(false);
+        }
+        let elapsed = self.started.get_or_insert_with(Instant::now).elapsed();
+        let there = elapsed >= DURATION;
+        let ease = if there {
+            1.
         } else {
-            for x in 0..w {
-                let offset = (row * sw + x * sw / w) * 4;
-                out.extend_from_slice(&p.pixels[offset..offset + 4]);
-            }
-            last = Some(row);
+            spring(elapsed.as_secs_f32())
+        };
+        self.show(x, overlay, ease, 1.)?;
+        Ok(there)
+    }
+
+    /// Lets the pictures go at their place, `since` that began. True once
+    /// they are gone.
+    fn fade(&self, x: &X, overlay: &mut Overlay, since: Duration) -> Result<bool> {
+        if !overlay.fades() || since >= FADE {
+            return Ok(true);
+        }
+        self.show(x, overlay, 1., 1. - spring(since.as_secs_f32()))?;
+        Ok(false)
+    }
+
+    /// What becomes of pictures that arrived at `at`: they stay for `hold`,
+    /// then fade. True once they are gone.
+    pub fn arrived(
+        &self,
+        x: &X,
+        overlay: &mut Overlay,
+        at: Instant,
+        hold: Duration,
+    ) -> Result<bool> {
+        match at.elapsed().checked_sub(hold) {
+            Some(since) => self.fade(x, overlay, since),
+            None => Ok(false),
         }
     }
 }
 
+/// A picked scene on its way from its card.
+pub struct Reveal {
+    pub flight: Flight,
+    /// Where the card was.
+    pub from: Rectangle,
+    pub target: Id,
+    pub time: u32,
+    pub incoming: Vec<Id>,
+    /// When the window was shown under the picture. The picture stays a
+    /// moment longer: apps need it to draw themselves again.
+    pub shown: Option<Instant>,
+}
+impl Reveal {
+    pub const HOLD: Duration = Duration::from_millis(150);
+}
+
+/// A scene that left the stage on its way to its card.
+pub struct Leaving {
+    pub flight: Flight,
+    pub id: Id,
+    pub landed: Option<Instant>,
+}
+impl Leaving {
+    /// The card is moved under the picture first, without a gap.
+    pub const HOLD: Duration = Duration::from_millis(40);
+}
+
 #[test]
-fn reveal_endpoints_and_pixels() {
-    let a = Rectangle {
-        x: 10,
-        y: 100,
-        width: 2,
-        height: 1,
+fn flight_endpoints() {
+    let rect = |x, y, width, height| Rectangle {
+        x,
+        y,
+        width,
+        height,
     };
-    let b = Rectangle {
-        x: -12,
-        y: 0,
-        width: 4,
-        height: 2,
-    };
+    let (a, b) = (rect(10, 100, 2, 1), rect(-12, 0, 4, 2));
     let dimensions = |r: Rectangle| (r.x, r.y, r.width, r.height);
     assert_eq!(dimensions(frame(a, b, 0.)), dimensions(a));
     assert_eq!(dimensions(frame(a, b, 1.)), dimensions(b));
-    let mut out = vec![];
-    scale(
-        &Preview {
-            width: 2,
-            height: 1,
-            pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
-        },
-        4,
-        2,
-        &mut out,
-    );
-    assert_eq!(
-        out,
-        [1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8].repeat(2)
-    );
+    // It starts from rest, never turns back, and is as good as there.
+    assert_eq!(spring(0.), 0.);
+    let steps: Vec<f32> = (0..=25).map(|i| spring(i as f32 / 100.)).collect();
+    assert!(steps.is_sorted() && *steps.last().unwrap() > 0.995);
 }

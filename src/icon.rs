@@ -1,5 +1,10 @@
+use crate::picture::Picture;
+
+/// As large as the original shows them.
+pub const SIZE: usize = 30;
+
 // _NET_WM_ICON is a sequence of width, height, then straight ARGB pixels.
-pub fn small(mut words: &[u32]) -> Option<Vec<u8>> {
+pub fn small(mut words: &[u32]) -> Option<Picture> {
     let mut best = None;
     let mut distance = u32::MAX;
     while let [w, h, tail @ ..] = words {
@@ -9,39 +14,41 @@ pub fn small(mut words: &[u32]) -> Option<Vec<u8>> {
         let Some((image, rest)) = tail.split_at_checked((*w * *h) as usize) else {
             break;
         };
-        let score = w.abs_diff(32) + h.abs_diff(32);
+        // Shrinking keeps an icon sharp, enlarging does not.
+        let short = (SIZE as u32).saturating_sub(*w.min(h));
+        let score = w.max(h).abs_diff(SIZE as u32) + short * 100;
         if score < distance {
             distance = score;
             best = Some((*w as usize, *h as usize, image));
         }
         words = rest;
     }
-    let (w, h, image) = best?;
-    let mut pixels = Vec::with_capacity(24 * 24 * 4);
-    for y in 0..24 {
-        for x in 0..24 {
-            let color = image[(y * h / 24) * w + x * w / 24];
-            let a = color >> 24;
-            for (shift, bg) in [(0, 0x26), (8, 0x1b), (16, 0x17)] {
-                pixels.push(((((color >> shift) & 255) * a + bg * (255 - a) + 127) / 255) as u8);
-            }
-            pixels.push(255);
-        }
-    }
-    Some(pixels)
+    let (width, height, image) = best?;
+    let icon = Picture {
+        width,
+        height,
+        pixels: image.iter().map(|p| premultiplied(*p)).collect(),
+    };
+    Some(icon.scaled(SIZE, SIZE))
+}
+fn premultiplied(p: u32) -> u32 {
+    let a = p >> 24;
+    let part = |shift: u32| ((((p >> shift) & 255) * a + 127) / 255) << shift;
+    a << 24 | part(16) | part(8) | part(0)
 }
 #[test]
 fn icon_data() {
     assert!(small(&[u32::MAX, 23]).is_none());
     assert!(small(&[32, 32, 1]).is_none());
     let icon = small(&[1, 1, 0, 2, 1, 0xff123456, 0]).unwrap();
-    assert_eq!(&icon[..4], &[0x56, 0x34, 0x12, 255]);
-    assert_eq!(&icon[92..96], &[0x26, 0x1b, 0x17, 255]);
+    assert_eq!(icon.pixels[0], 0xff123456);
+    assert_eq!(icon.pixels[SIZE - 1], 0);
+    assert_eq!(premultiplied(0x80ff_0000), 0x8080_0000);
 }
 
 // Some clients expose only the ICCCM icon pixmap. Read the common
 // TrueColor format and respect its optional one-bit transparency mask.
-fn legacy(x: &crate::x::X, id: u32) -> Option<Vec<u8>> {
+fn legacy(x: &crate::x::X, id: u32) -> Option<Picture> {
     use x11rb::{connection::Connection, protocol::xproto::*};
     let hints = x.values(id, AtomEnum::WM_HINTS.into()).ok()?;
     let flags = *hints.first()?;
@@ -92,7 +99,7 @@ fn legacy(x: &crate::x::X, id: u32) -> Option<Vec<u8>> {
     small(&words)
 }
 
-pub fn load(x: &crate::x::X, id: u32) -> Option<Vec<u8>> {
+pub fn load(x: &crate::x::X, id: u32) -> Option<Picture> {
     use x11rb::protocol::xproto::*;
     // A single 256px icon already exceeds the generic property reader.
     let icon =

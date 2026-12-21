@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-x11rb = { version = "0.13.1", default-features = false }
+x11rb = { version = "0.13.1", default-features = false, features = ["dri3", "present", "render", "shape"] }
 ctrlc = { version = "3.4", features = ["termination"] }
 
 [features]

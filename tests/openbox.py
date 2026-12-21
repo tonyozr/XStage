@@ -96,7 +96,7 @@ try:
     assert len(cards())==2
     def pixel(w,x,y):
         return hex(int.from_bytes(w.get_image(x,y,1,1,X.ZPixmap,0xffffffff).data[:3], 'little'))
-    samples={pixel(w,14,100):pixel(w,80,40) for w in cards()}
+    samples={pixel(w,18,112):pixel(w,80,40) for w in cards()}
     print('icon -> preview RGB, Console is covered', samples,flush=True)
     assert samples['0x4583ca']=='0x4583ca'
     assert '0x72549c' in samples
@@ -116,9 +116,15 @@ try:
     def reveals():
         return [w for w in root.query_tree().children if w.get_wm_name()=='XStage reveal']
     overlay,=reveals()
-    width=overlay.get_geometry().width
-    time.sleep(.055)
-    assert width<overlay.get_geometry().width<=310
+    g=overlay.get_geometry()
+    if g.depth==32:
+        # See-through: pictures move within a window as large as the screen.
+        size=root.get_geometry()
+        assert (g.x,g.y,g.width,g.height)==(0,0,size.width,size.height)
+        time.sleep(.055)
+    else:
+        time.sleep(.055)
+        assert g.width<overlay.get_geometry().width<=310
     time.sleep(.18)
     def origin(w):
         return list(w.get_full_property(atom('_NET_WM_ICON_GEOMETRY'),Xatom.CARDINAL).value)
