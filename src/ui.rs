@@ -38,6 +38,15 @@ const MENU: (u16, u16) = (150, 66);
 /// Where the menu's second item starts.
 pub const MENU_SPLIT: i16 = 33;
 
+/// The tray icon on a 32 x 32 grid, wide like a screen: the active window
+/// and two scenes beside it, as left, top, right, bottom and radius.
+fn glyph() -> [(f32, f32, f32, f32, f32); 3] {
+    [
+        (1.5, 9., 8., 16., 2.5),
+        (1.5, 18., 8., 25., 2.5),
+        (10.5, 7., 30.5, 25., 4.5),
+    ]
+}
 pub fn status(enabled: bool) -> &'static str {
     if enabled { "Enabled" } else { "Disabled" }
 }
@@ -302,24 +311,64 @@ impl Ui {
     fn paint_icon(&self, x: &X) -> Result<()> {
         let w = self.icon;
         let g = x.c.get_geometry(w)?.reply()?;
-        let size = g.width.min(g.height);
-        let unit = |v: u16| ((v as u32 * size as u32 / 32) as u16).max(1);
-        let opaque = if self.depth == 32 { 0xff00_0000 } else { 0 };
-        let color = opaque | if self.enabled { self.accent } else { 0x656972 };
-        x.c.clear_area(false, w, 0, 0, 0, 0)?;
-        x.c.change_gc(self.fine, &ChangeGCAux::new().foreground(color))?;
-        // Like Stage Manager: the active window and two scenes beside it.
-        for (left, top, width, height, radius) in
-            [(3, 7, 5, 7, 2), (3, 18, 5, 7, 2), (11, 5, 18, 22, 4)]
-        {
-            let area = rect(
-                unit(left) as i16,
-                unit(top) as i16,
-                unit(width),
-                unit(height),
-            );
-            x.c.poly_fill_rectangle(w, self.fine, &rounded(area, unit(radius)))?;
+        let (width, height) = (usize::from(g.width), usize::from(g.height));
+        let color = if self.enabled { self.accent } else { 0x656972 };
+        if self.depth != 32 {
+            // No alpha to smooth the edges with.
+            x.c.clear_area(false, w, 0, 0, 0, 0)?;
+            x.c.change_gc(self.fine, &ChangeGCAux::new().foreground(color))?;
+            let scale = |v: f32, n: usize| (v * n as f32 / 32.) as i16;
+            for (l, t, r, b, radius) in glyph() {
+                let area = rect(
+                    scale(l, width),
+                    scale(t, height),
+                    scale(r - l, width) as u16,
+                    scale(b - t, height) as u16,
+                );
+                let radius = scale(radius, width) as u16;
+                x.c.poly_fill_rectangle(w, self.fine, &rounded(area, radius))?;
+            }
+            return Ok(());
         }
+        // Straight coverage of 4 x 4 samples per pixel, premultiplied.
+        let mut data = Vec::with_capacity(width * height * 4);
+        for py in 0..height {
+            for px in 0..width {
+                let mut hits = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let u = (px as f32 + (sx as f32 + 0.5) / 4.) * 32. / width as f32;
+                        let v = (py as f32 + (sy as f32 + 0.5) / 4.) * 32. / height as f32;
+                        hits += glyph().iter().any(|&(l, t, r, b, radius)| {
+                            let (cx, cy) = ((l + r) / 2., (t + b) / 2.);
+                            let dx = (u - cx).abs() - ((r - l) / 2. - radius);
+                            let dy = (v - cy).abs() - ((b - t) / 2. - radius);
+                            dx.max(0.).hypot(dy.max(0.)) <= radius
+                        }) as u32;
+                    }
+                }
+                let part = |shift: u32| ((color >> shift & 255) * hits / 16) << shift;
+                let alpha = (255 * hits / 16) << 24;
+                let pixel = alpha | part(16) | part(8) | part(0);
+                data.extend(if x.c.setup().image_byte_order == ImageOrder::LSB_FIRST {
+                    pixel.to_le_bytes()
+                } else {
+                    pixel.to_be_bytes()
+                });
+            }
+        }
+        x.c.put_image(
+            ImageFormat::Z_PIXMAP,
+            w,
+            self.fine,
+            g.width,
+            g.height,
+            0,
+            0,
+            0,
+            32,
+            &data,
+        )?;
         Ok(())
     }
     pub fn popup(&mut self, x: &X) -> Result<()> {
