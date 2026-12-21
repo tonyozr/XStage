@@ -141,8 +141,6 @@ pub struct Ui {
     hold: Instant,
     pub icon: Id,
     owner: Id,
-    /// For the tray icon.
-    gc: Gcontext,
     /// For cards and the menu, and their depth.
     fine: Gcontext,
     depth: u8,
@@ -161,7 +159,6 @@ pub struct Ui {
 }
 impl Ui {
     pub fn new(x: &X, enabled: bool) -> Result<Self> {
-        let gc = x.c.generate_id()?;
         let font = x.c.generate_id()?;
         // PawShell's server has the system's own font under the first name.
         let names: [&[u8]; 3] = [
@@ -174,7 +171,6 @@ impl Ui {
                 break;
             }
         }
-        x.c.create_gc(gc, x.root, &CreateGCAux::new().graphics_exposures(0))?;
         let mut ui = Self {
             bounds: HashMap::new(),
             overlap: false,
@@ -187,7 +183,6 @@ impl Ui {
             hold: Instant::now(),
             icon: 0,
             owner: 0,
-            gc,
             fine: 0,
             depth: 0,
             font,
@@ -229,6 +224,11 @@ impl Ui {
         self.hover = None;
         self.height = 0;
         self.menu_open = false;
+        // The tray icon's depth follows the cards'.
+        if self.icon != 0 {
+            x.c.destroy_window(self.icon)?;
+            self.icon = 0;
+        }
         if self.menu != 0 {
             x.c.destroy_window(self.menu)?;
             x.c.free_gc(self.fine)?;
@@ -264,7 +264,7 @@ impl Ui {
         if owner == 0 {
             return Ok(());
         }
-        let icon = x.window(32, 32, false)?;
+        let icon = x.tray_icon(32)?;
         self.icon = icon;
         x.identify(icon, status(self.enabled))?;
         let mut command = env::current_exe()?.to_string_lossy().as_bytes().to_vec();
@@ -304,10 +304,10 @@ impl Ui {
         let g = x.c.get_geometry(w)?.reply()?;
         let size = g.width.min(g.height);
         let unit = |v: u16| ((v as u32 * size as u32 / 32) as u16).max(1);
-        let color = if self.enabled { self.accent } else { 0x656972 };
-        x.c.change_gc(self.gc, &ChangeGCAux::new().foreground(0x171b26))?;
-        x.c.poly_fill_rectangle(w, self.gc, &[rect(0, 0, g.width, g.height)])?;
-        x.c.change_gc(self.gc, &ChangeGCAux::new().foreground(color))?;
+        let opaque = if self.depth == 32 { 0xff00_0000 } else { 0 };
+        let color = opaque | if self.enabled { self.accent } else { 0x656972 };
+        x.c.clear_area(false, w, 0, 0, 0, 0)?;
+        x.c.change_gc(self.fine, &ChangeGCAux::new().foreground(color))?;
         // Like Stage Manager: the active window and two scenes beside it.
         for (left, top, width, height, radius) in
             [(3, 7, 5, 7, 2), (3, 18, 5, 7, 2), (11, 5, 18, 22, 4)]
@@ -318,7 +318,7 @@ impl Ui {
                 unit(width),
                 unit(height),
             );
-            x.c.poly_fill_rectangle(w, self.gc, &rounded(area, unit(radius)))?;
+            x.c.poly_fill_rectangle(w, self.fine, &rounded(area, unit(radius)))?;
         }
         Ok(())
     }

@@ -248,6 +248,17 @@ impl X {
     pub fn card(&self, width: u16, height: u16) -> Result<Id> {
         self.create(width, height, true, self.argb.filter(|_| self.blended))
     }
+    /// A tray icon: see-through where the server can do that, otherwise it
+    /// shows the tray's own background.
+    pub fn tray_icon(&self, size: u16) -> Result<Id> {
+        let argb = self.argb.filter(|_| self.blended);
+        let w = self.create(size, size, false, argb)?;
+        if argb.is_none() {
+            let aux = ChangeWindowAttributesAux::new().background_pixmap(Pixmap::from(1u32));
+            self.c.change_window_attributes(w, &aux)?;
+        }
+        Ok(w)
+    }
     fn create(
         &self,
         width: u16,
