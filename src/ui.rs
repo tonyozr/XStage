@@ -208,10 +208,13 @@ impl Ui {
     /// Takes a new accent colour over when it has changed.
     pub fn follow_accent(&mut self, x: &X) -> Result<()> {
         let accent = x.accent().unwrap_or(accent::DEFAULT);
-        if std::mem::replace(&mut self.accent, accent) != accent
-            && let Some(w) = self.hover
-        {
-            self.paint(x, w)?;
+        if std::mem::replace(&mut self.accent, accent) != accent {
+            if let Some(w) = self.hover {
+                self.paint(x, w)?;
+            }
+            if self.icon != 0 {
+                self.paint_icon(x)?;
+            }
         }
         Ok(())
     }
@@ -301,20 +304,23 @@ impl Ui {
         let g = x.c.get_geometry(w)?.reply()?;
         let size = g.width.min(g.height);
         let unit = |v: u16| ((v as u32 * size as u32 / 32) as u16).max(1);
-        let fill = |r: (u16, u16, u16, u16), color: u32| -> Result<()> {
-            let area = rect(unit(r.0) as i16, unit(r.1) as i16, unit(r.2), unit(r.3));
-            x.c.change_gc(self.gc, &ChangeGCAux::new().foreground(color))?;
-            x.c.poly_fill_rectangle(w, self.gc, &[area])?;
-            Ok(())
-        };
+        let color = if self.enabled { self.accent } else { 0x656972 };
         x.c.change_gc(self.gc, &ChangeGCAux::new().foreground(0x171b26))?;
         x.c.poly_fill_rectangle(w, self.gc, &[rect(0, 0, g.width, g.height)])?;
-        let color = if self.enabled { 0x76ceff } else { 0x656972 };
-        for top in [5, 13, 21] {
-            fill((3, top, 6, 6), color)?;
+        x.c.change_gc(self.gc, &ChangeGCAux::new().foreground(color))?;
+        // Like Stage Manager: the active window and two scenes beside it.
+        for (left, top, width, height, radius) in
+            [(3, 7, 5, 7, 2), (3, 18, 5, 7, 2), (11, 5, 18, 22, 4)]
+        {
+            let area = rect(
+                unit(left) as i16,
+                unit(top) as i16,
+                unit(width),
+                unit(height),
+            );
+            x.c.poly_fill_rectangle(w, self.gc, &rounded(area, unit(radius)))?;
         }
-        fill((12, 5, 17, 22), color)?;
-        fill((14, 10, 13, 15), 0x252c3e)
+        Ok(())
     }
     pub fn popup(&mut self, x: &X) -> Result<()> {
         if self.menu_open {
