@@ -20,7 +20,7 @@ minimized.
 
 `python3 tests/openbox.py` needs python-xlib and an empty, disposable Openbox
 session. It opens three windows and a small tray, and drives a debug build with
-XTEST through switching, moving windows, minimizing, hiding and revealing the
+XTEST through switching, moving windows, dragging them onto the cards, minimizing, hiding and revealing the
 cards, a second start, the saved state, toggling and restoration on quit. It
 takes about 20 seconds.
 

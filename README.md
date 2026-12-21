@@ -14,7 +14,7 @@ windows and those of X applications alike.
 ## Features
 
 - **Scenes**: windows are grouped by application. Windows can be moved into the
-  current scene or split off into their own.
+  current scene, dragged back onto the cards or split off into their own.
 - **Cards**: the six most recently used scenes, newest first, each with a
   picture of its window and the icons of its applications.
 - **Animations on the server**: pictures of windows stay in the X server.
@@ -37,7 +37,8 @@ windows and those of X applications alike.
   shadows and pictures of covered windows may be black.
 - **On Windows**: PawShell newer than v0.2.2, with its X server on
   (`server = "auto"`, the default on Windows). Until the next release that means
-  a build of its `main` branch.
+  a build of its `main` branch. Dragging windows onto the cards needs a server
+  that tells of buttons held over native windows in QueryPointer.
 
 XStage uses SHAPE, RENDER and Present where the server has them and works
 without. Scenes then switch without animation.
@@ -62,6 +63,8 @@ Do not run it together with another stage manager.
 | --- | --- |
 | Click a card | Switch to that scene |
 | Drag a card into the screen | Bring its last window into the current scene |
+| Drag a window by its title onto a card | Move it to that scene |
+| Drag a window by its title beside the cards | Put it back as a scene of its own |
 | Middle-click a card | Split the active window from its scene |
 | Minimize a window | It becomes the first card |
 | Move the pointer to the left edge | Show the cards while a window covers their place |
@@ -105,6 +108,7 @@ The last choice is kept in `$XDG_STATE_HOME/xstage/enabled` (by default
 | [`lib.rs`](src/lib.rs) | Event loop, the single instance per screen, commands between instances |
 | [`scenes.rs`](src/scenes.rs) | Scenes: groups, moves, and which windows XStage has minimized |
 | [`x.rs`](src/x.rs) | The X11 side: window list, properties, minimize, restore, focus |
+| [`carry.rs`](src/carry.rs) | Windows dragged by their title, seen from the pointer and their places |
 | [`ui.rs`](src/ui.rs) | Cards, tray icon and menu, drawn with core requests |
 | [`shot.rs`](src/shot.rs), [`picture.rs`](src/picture.rs) | Pictures of windows, in the server or scaled here without RENDER |
 | [`reveal.rs`](src/reveal.rs), [`transition.rs`](src/transition.rs) | The flights, and hints for the window manager's own animation |

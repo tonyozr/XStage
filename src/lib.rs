@@ -2,6 +2,7 @@
 //! `main.rs` is the program on its own.
 
 mod accent;
+mod carry;
 mod icon;
 #[cfg(windows)]
 mod native;
@@ -65,6 +66,10 @@ struct App {
     reveal: Option<reveal::Reveal>,
     overlay: reveal::Overlay,
     leaving: Option<reveal::Leaving>,
+    carry: carry::Carry,
+    /// A window put back among the cards, and where it was before it was
+    /// dragged there: where it returns to.
+    home: Option<(Id, Rectangle)>,
     trail: reveal::Overlay,
     started: Instant,
     path: PathBuf,
@@ -105,6 +110,8 @@ impl App {
         self.ui.bounds.clear();
         self.ui.overlap = false;
         self.ui.drag = None;
+        self.ui.carried = None;
+        self.carry = Default::default();
         self.ui.layout(&self.x, &self.scenes, &[])
     }
     fn toggle(&mut self) -> Result<()> {
@@ -293,6 +300,45 @@ impl App {
         }
         Ok(())
     }
+    /// Follows a window the user drags, and puts it back among the cards
+    /// when it is dropped on them.
+    fn follow(&mut self, now: Instant) -> Result<()> {
+        if !self.ui.enabled || self.ui.drag.is_some() {
+            return Ok(());
+        }
+        let Some(p) = self.carry.pointer(&self.x, self.control, now)? else {
+            return Ok(());
+        };
+        let group = (self.scenes.current()).map_or(&[][..], |i| &self.scenes.groups[i]);
+        let step = self.carry.step(&p, group, |id| {
+            self.x
+                .viewable(id)
+                .then(|| self.x.bounds(id).ok())
+                .flatten()
+        });
+        self.ui.carried = None;
+        match step {
+            carry::Step::Nothing => {}
+            carry::Step::Carried => {
+                self.ui.carried = Some((p.root_x, p.root_y));
+                self.ui.outside |= self.carry.pressed > ui::WIDTH as i16;
+            }
+            carry::Step::Dropped(id, home) => {
+                let onto = match self.ui.drop_at((p.root_x, p.root_y)) {
+                    Some(ui::Drop::Onto(card)) => Some(card),
+                    Some(ui::Drop::Beside) => None,
+                    None => return Ok(()),
+                };
+                self.finish_reveal()?;
+                if self.scenes.put_back(id, onto) {
+                    self.home = Some((id, home));
+                    self.refresh(self.scenes.active, 0)?;
+                    self.home = None;
+                }
+            }
+        }
+        Ok(())
+    }
     fn refresh(&mut self, explicit: Option<Id>, time: u32) -> Result<()> {
         if !self.ui.enabled {
             return Ok(());
@@ -321,7 +367,10 @@ impl App {
                 self.ui.images.insert(id, p);
             }
         }
-        let focus = explicit.or_else(|| self.x.first(self.x.root, self.x.a._NET_ACTIVE_WINDOW));
+        let focus = explicit.or_else(|| {
+            let focus = self.x.first(self.x.root, self.x.a._NET_ACTIVE_WINDOW);
+            focus.filter(|id| self.scenes.leaving != Some(*id))
+        });
         if let Some(id) = focus
             && clients
                 .iter()
@@ -333,7 +382,7 @@ impl App {
             self.scenes.select(id);
         }
         let (show, hide) = self.scenes.changes(&clients, explicit);
-        if previous.is_some() {
+        if previous.is_some() || self.home.is_some() {
             flights.extend_from_slice(&hide);
         }
         self.ui.overlap = false;
@@ -367,9 +416,21 @@ impl App {
         self.finish_leaving()?;
         self.leave(&flights)?;
         for id in hide {
+            if let Some((_, r)) = self.home.filter(|h| h.0 == id) {
+                self.x.place(id, r.x, r.y)?;
+            }
             self.transitions.prepare(&self.x, id, None);
             if self.x.hide(id).is_ok() {
                 self.scenes.owned.insert(id);
+            }
+        }
+        // Where they come back to: not where they were dropped.
+        for &id in &show {
+            if let Ok(r) = self.x.bounds(id)
+                && i32::from(r.x) + i32::from(r.width) > 0
+                && i32::from(r.y) + i32::from(r.height) > 0
+            {
+                self.ui.bounds.insert(id, r);
             }
         }
         if let Some(id) = explicit.filter(|id| show.contains(id))
@@ -499,6 +560,7 @@ impl App {
                 next = Instant::now() + Duration::from_millis(250);
             }
             let frame = Instant::now();
+            self.follow(frame)?;
             self.ui.pointer(&self.x, frame)?;
             self.ui.animate(&self.x, frame)?;
             self.fly()?;
@@ -592,6 +654,8 @@ pub fn run(enabled: bool) -> Result<()> {
         reveal: None,
         overlay,
         leaving: None,
+        carry: Default::default(),
+        home: None,
         trail,
         started,
         path,

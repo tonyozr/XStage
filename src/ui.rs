@@ -32,6 +32,10 @@ const ICON_TOP: i16 = 99;
 /// As many icons as fit side by side.
 const ICONS: usize = 6;
 const RADIUS: u16 = 7;
+/// How near the edge the pointer brings the hidden cards out.
+const REACH: i16 = 3;
+/// Windows snaps what is dropped at the very edge.
+const SNAP: i16 = if cfg!(windows) { 2 } else { -1 };
 /// Out of sight, left of the screen.
 const AWAY: i32 = -(WIDTH as i32) - 2;
 const MENU: (u16, u16) = (150, 66);
@@ -137,6 +141,14 @@ impl Drag {
         self.x.abs_diff(x).max(self.y.abs_diff(y)) > 6
     }
 }
+/// Where a window dragged over the strip would go.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Drop {
+    /// To the scene of the card that shows this window.
+    Onto(Id),
+    /// To a scene of its own.
+    Beside,
+}
 pub struct Ui {
     pub bounds: HashMap<Id, Rectangle>,
     pub overlap: bool,
@@ -164,6 +176,13 @@ pub struct Ui {
     pub awaited: Option<Id>,
     pub images: HashMap<Id, Preview>,
     pub drag: Option<Drag>,
+    /// Where the pointer has a window the user drags by its title.
+    pub carried: Option<(i16, i16)>,
+    /// It has been beside the strip: getting there is meant, not a window
+    /// moved a little that was there all along.
+    pub outside: bool,
+    /// And where that would go.
+    pub drop: Option<Drop>,
     pub enabled: bool,
 }
 impl Ui {
@@ -204,6 +223,9 @@ impl Ui {
             awaited: None,
             images: HashMap::new(),
             drag: None,
+            carried: None,
+            outside: false,
+            drop: None,
             enabled,
         };
         ui.rebuild(x)?;
@@ -504,6 +526,57 @@ impl Ui {
         Ok(())
     }
 
+    /// What a window dropped at this point goes to, if it is the strip's.
+    pub fn drop_at(&self, (x, y): (i16, i16)) -> Option<Drop> {
+        if self.hidden || x <= SNAP || x > WIDTH as i16 {
+            return None;
+        }
+        let half = GAP as i16 / 2;
+        let under = self.cards.iter().find(|c| {
+            self.slot(c.id)
+                .is_some_and(|r| (r.y - half..r.y + r.height as i16 + half).contains(&y))
+        });
+        Some(under.map_or(Drop::Beside, |c| Drop::Onto(c.id)))
+    }
+    /// The strip while a window is dragged: it stays as it is, comes out for
+    /// one that is brought there, and frames the card below.
+    fn guide(&mut self, x: &X, at: (i16, i16)) -> Result<()> {
+        self.outside |= at.0 > WIDTH as i16;
+        let near = if self.outside { WIDTH as i16 } else { REACH };
+        let out = self.hidden && at.0 <= near;
+        self.hidden &= !out;
+        let drop = self.drop_at(at);
+        let entered = drop.is_some() && self.drop.is_none();
+        self.drop = drop;
+        if out || entered {
+            self.raise(x)?;
+        }
+        let hover = match drop {
+            Some(Drop::Onto(id)) => self.cards.iter().find(|c| c.id == id).map(|c| c.w),
+            _ => None,
+        };
+        self.point(x, hover)?;
+        if out { self.settle(x) } else { Ok(()) }
+    }
+    /// Frames the card under the pointer.
+    fn point(&mut self, x: &X, hover: Option<Id>) -> Result<()> {
+        let previous = std::mem::replace(&mut self.hover, hover);
+        if previous != hover {
+            for w in [previous, hover].into_iter().flatten() {
+                self.paint(x, w)?;
+            }
+        }
+        Ok(())
+    }
+    /// Puts the cards over all windows.
+    fn raise(&self, x: &X) -> Result<()> {
+        let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+        for m in &self.motion {
+            x.c.configure_window(m.w, &above)?;
+        }
+        Ok(())
+    }
+
     pub fn pointer(&mut self, x: &X, now: Instant) -> Result<()> {
         if let Some(drag) = &self.drag {
             let p = x.c.query_pointer(x.root)?.reply()?;
@@ -520,6 +593,10 @@ impl Ui {
             }
             return Ok(());
         }
+        if let Some(at) = self.carried {
+            return self.guide(x, at);
+        }
+        (self.drop, self.outside) = (None, false);
         if self.cards.is_empty() || self.awaited.is_some() || now < self.next_pointer {
             return Ok(());
         }
@@ -532,21 +609,14 @@ impl Ui {
         }
         let hidden = self.overlap
             && now >= self.hold
-            && p.root_x > if self.hidden { 3 } else { WIDTH as i16 };
+            && p.root_x > if self.hidden { REACH } else { WIDTH as i16 };
         if hidden == self.hidden && hover == self.hover {
             return Ok(());
         }
-        let previous = self.hover;
         self.hidden = hidden;
-        self.hover = hover;
-        for w in [previous, hover].into_iter().flatten() {
-            self.paint(x, w)?;
-        }
+        self.point(x, hover)?;
         if !hidden {
-            let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
-            for m in &self.motion {
-                x.c.configure_window(m.w, &above)?;
-            }
+            self.raise(x)?;
         }
         self.settle(x)
     }

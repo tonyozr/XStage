@@ -12,6 +12,9 @@ pub struct Scenes {
     pub groups: Vec<Vec<Id>>,
     pub active: Option<Id>,
     pub owned: HashSet<Id>,
+    /// Put back among the cards and not minimized yet. It still has the
+    /// focus, which must not bring its scene back.
+    pub leaving: Option<Id>,
     visible: HashSet<Id>,
     parked: HashSet<Id>,
     labels: HashMap<Id, String>,
@@ -42,6 +45,7 @@ impl Scenes {
         self.apps.retain(|w, _| live.contains(w));
         self.owned.retain(|w| live.contains(w));
         let visible: HashSet<_> = clients.iter().filter(|w| !w.hidden).map(|w| w.id).collect();
+        self.leaving = self.leaving.filter(|id| visible.contains(id));
         self.parked
             .retain(|id| live.contains(id) && !visible.contains(id));
         let mut minimized = vec![];
@@ -116,6 +120,26 @@ impl Scenes {
             self.active = Some(id);
         }
     }
+    /// Takes a window out of the current scene, into the scene of the card
+    /// that shows `onto`, or one of its own. The last one leaves none
+    /// current. False if it is not in the current scene.
+    pub fn put_back(&mut self, id: Id, onto: Option<Id>) -> bool {
+        let Some(from) = self.current().filter(|&i| self.groups[i].contains(&id)) else {
+            return false;
+        };
+        let to = onto.and_then(|w| self.index(w)).filter(|&i| i != from);
+        self.groups[from].retain(|&w| w != id);
+        if self.active == Some(id) {
+            self.active = self.groups[from].last().copied();
+        }
+        match to {
+            Some(to) => self.groups[to].push(id),
+            None => self.groups.insert(from + 1, vec![id]),
+        }
+        self.groups.retain(|g| !g.is_empty());
+        self.leaving = Some(id);
+        true
+    }
     pub fn split(&mut self) {
         if let Some(i) = self.current()
             && self.groups[i].len() > 1
@@ -142,7 +166,10 @@ impl Scenes {
     // Preserve windows the user minimized before XStage took control.
     pub fn changes(&self, clients: &[Client], explicit: Option<Id>) -> (Vec<Id>, Vec<Id>) {
         let Some(i) = self.current() else {
-            return Default::default();
+            let gone = |w: &&Client| {
+                !w.hidden && self.leaving == Some(w.id) && !self.owned.contains(&w.id)
+            };
+            return (vec![], clients.iter().filter(gone).map(|w| w.id).collect());
         };
         let mut show = vec![];
         let mut hide = vec![];
@@ -229,6 +256,32 @@ mod tests {
         assert!(s.owned.is_empty());
         s.select(3);
         assert_eq!(s.changes(&clients, Some(3)).0, [1, 3]);
+    }
+    #[test]
+    fn put_back() {
+        let mut s = Scenes::default();
+        let clients = [c(1, "A"), c(2, "A"), c(3, "B"), c(4, "C")];
+        s.sync(&clients);
+        s.select(2);
+        s.owned.extend([3, 4]);
+        assert!(!s.put_back(3, None), "not in the current scene");
+        // Beside the cards: a scene of its own, the first one.
+        assert!(s.put_back(2, None));
+        assert_eq!(s.groups, [vec![1], vec![2], vec![3], vec![4]]);
+        assert_eq!((s.active, s.cards()[0].0), (Some(1), 2));
+        assert_eq!(s.changes(&clients, Some(1)), (vec![], vec![2]));
+        s.owned.insert(2);
+        // Onto a card, the last window of the scene: none is current.
+        assert!(s.put_back(1, Some(3)));
+        assert_eq!(s.groups, [vec![2], vec![3, 1], vec![4]]);
+        assert_eq!(s.active, None);
+        assert_eq!(s.changes(&clients, None), (vec![], vec![1]));
+        s.owned.insert(1);
+        assert_eq!(s.changes(&clients, None), (vec![], vec![]));
+        // Minimized: it may be brought back by any means.
+        let hidden = clients.map(|w| Client { hidden: true, ..w });
+        s.sync(&hidden);
+        assert_eq!(s.leaving, None);
     }
     #[test]
     fn six_cards() {

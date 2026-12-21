@@ -28,6 +28,26 @@ def click(x,y,drag=0,wait=.65):
     d.sync()
     time.sleep(wait)
 
+def carry(w,x,y,wait=.9):
+    """Drag a window by its title until the pointer is there."""
+    frame=w.query_tree().parent
+    while frame.query_tree().parent.id!=root.id:
+        frame=frame.query_tree().parent
+    f=frame.get_geometry()
+    left,top=f.x+f.width//2,f.y+8
+    xtest.fake_input(d,X.MotionNotify,x=left,y=top)
+    xtest.fake_input(d,X.ButtonPress,1)
+    d.sync()
+    time.sleep(.1)
+    for i in range(1,11):
+        xtest.fake_input(d,X.MotionNotify,x=left+(x-left)*i//10,y=top+(y-top)*i//10)
+        d.sync()
+        time.sleep(.03)
+    time.sleep(.1)
+    xtest.fake_input(d,X.ButtonRelease,1)
+    d.sync()
+    time.sleep(wait)
+
 def window(x,y,width,height,color,override=False):
     return root.create_window(x,y,width,height,0,X.CopyFromParent,
         X.InputOutput,X.CopyFromParent,background_pixel=color,override_redirect=override)
@@ -125,11 +145,14 @@ try:
     else:
         time.sleep(.055)
         assert g.width<overlay.get_geometry().width<=310
-    time.sleep(.18)
     def origin(w):
         return list(w.get_full_property(atom('_NET_WM_ICON_GEOMETRY'),Xatom.CARDINAL).value)
-    assert any(origin(w)[0]<190 for w in [a,b,c])
-    time.sleep(.38)
+    # There when the picture arrives, which takes longer without a GPU.
+    deadline=time.monotonic()+2
+    while not any(origin(w)[0]<190 for w in [a,b,c]):
+        assert time.monotonic()<deadline,'no stage origin'
+        time.sleep(.01)
+    time.sleep(.6)
     assert all(origin(w)==[500,960,48,48] for w in [a,b,c])
     print('PASS stage origin and dock hint restoration',flush=True)
     # One window is kept for all reveals, off the screen between them.
@@ -144,6 +167,33 @@ try:
     click(65,cards()[0].get_geometry().y+46,240)
     assert sum(map(shown,[a,b,c]))==2 and len(cards())==1
     print('PASS tray, grace, switching, pull from scene',flush=True)
+    # Windows dragged onto the cards go back among them.
+    def place(w):
+        p=root.translate_coords(w,0,0)
+        return p.x,p.y
+    def middle(card):
+        return card.get_geometry().y+70
+    moved,other=[w for w in [a,b,c] if shown(w)]
+    home=place(moved)
+    carry(moved,600,500)
+    assert shown(moved) and place(moved)!=home,'a drag elsewhere is only a move'
+    home=place(moved)
+    carry(moved,90,30)
+    assert not shown(moved) and shown(other) and len(cards())==2
+    first=min(cards(),key=lambda w:w.get_geometry().y)
+    click(65,first.get_geometry().y+80,240)
+    assert shown(moved) and shown(other) and len(cards())==1
+    assert place(moved)==home,(place(moved),home)
+    carry(moved,90,middle(cards()[0]))
+    assert not shown(moved) and shown(other) and len(cards())==1,'joins the scene of the card'
+    carry(other,90,30)
+    assert not any(map(shown,[a,b,c])) and len(cards())==2,'the last one leaves an empty screen'
+    first=min(cards(),key=lambda w:w.get_geometry().y)
+    click(65,first.get_geometry().y+80)
+    assert shown(other) and len(cards())==1
+    click(65,cards()[0].get_geometry().y+80,240)
+    assert shown(moved) and shown(other) and len(cards())==1
+    print('PASS drag onto the cards and back',flush=True)
     # Native minimize of one group member should create a separate card.
     member=next(w for w in [a,b,c] if shown(w))
     event=Xlib.protocol.event.ClientMessage(window=member,client_type=atom('WM_CHANGE_STATE'),data=(32,[3,0,0,0,0]))

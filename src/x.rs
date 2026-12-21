@@ -19,7 +19,7 @@ x11rb::atom_manager! {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_WM_DESKTOP, _NET_CURRENT_DESKTOP,
         _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DOCK,
-        _NET_WM_NAME, _NET_WM_ICON_GEOMETRY, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
+        _NET_WM_NAME, _NET_WM_ICON_GEOMETRY, _NET_MOVERESIZE_WINDOW, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
         WM_PROTOCOLS, WM_TAKE_FOCUS,
         _NET_SYSTEM_TRAY_OPCODE, _XEMBED_INFO, _XSTAGE_CONTROL, _XSTAGE_ENABLED,
         _XSETTINGS_SETTINGS,
@@ -407,6 +407,20 @@ impl X {
             width: g.width,
             height: g.height,
         })
+    }
+    /// Moves a window so that its [`X::bounds`] start there.
+    pub fn place(&self, id: Id, x: i16, y: i16) -> Result<()> {
+        let (x, y) = (i32::from(x), i32::from(y));
+        if self.paw {
+            let place = ConfigureWindowAux::new().x(x).y(y);
+            self.c.configure_window(id, &place)?;
+            return Ok(());
+        }
+        // Static gravity: the window's own corner, not its frame's. From a
+        // pager, with x and y given.
+        const FLAGS: u32 = 10 | 1 << 8 | 1 << 9 | 2 << 12;
+        let data = [FLAGS, x as u32, y as u32, 0, 0];
+        self.send(self.root, id, self.a._NET_MOVERESIZE_WINDOW, data)
     }
     pub fn viewable(&self, id: Id) -> bool {
         let asked = self.c.get_window_attributes(id).ok();
