@@ -122,13 +122,18 @@ impl Overlay {
         };
         if self.depth == 32 {
             // The first one also wipes away the frame before, at once.
+            // Pictures are drawn only where they are: around one, some
+            // servers (glamor) see an opaque picture as black, and faded,
+            // the whole screen would darken.
             let all = area(self.size.0, self.size.1);
             for (i, &(shot, r)) in pictures.iter().enumerate() {
-                let (op, area) = match i {
-                    0 => (PictOp::SRC, all),
-                    _ => (PictOp::OVER, r),
+                let op = if i == 0 {
+                    canvas.clear(&around(all, r))?;
+                    PictOp::SRC
+                } else {
+                    PictOp::OVER
                 };
-                shot.draw(x, canvas, op, r, area, opacity)?;
+                shot.draw(x, canvas, op, r, r, opacity)?;
             }
             if self.away {
                 x.c.configure_window(self.window, &above.x(0).y(0))?;
@@ -152,6 +157,36 @@ impl Overlay {
     fn fades(&self) -> bool {
         self.depth == 32
     }
+}
+
+/// What of `all` lies outside `r`: up to four rectangles.
+fn around(all: Rectangle, r: Rectangle) -> Vec<Rectangle> {
+    let edges = |r: Rectangle| {
+        let (x, y) = (i32::from(r.x), i32::from(r.y));
+        (x, y, x + i32::from(r.width), y + i32::from(r.height))
+    };
+    let (left, top, right, bottom) = edges(all);
+    let (l, t, rr, b) = edges(r);
+    let (l, rr) = (l.clamp(left, right), rr.clamp(left, right));
+    let (t, b) = (t.clamp(top, bottom), b.clamp(top, bottom));
+    let rect = |x0: i32, y0: i32, x1: i32, y1: i32| Rectangle {
+        x: x0 as i16,
+        y: y0 as i16,
+        width: (x1 - x0) as u16,
+        height: (y1 - y0) as u16,
+    };
+    if l >= rr || t >= b {
+        return vec![all];
+    }
+    [
+        rect(left, top, right, t),
+        rect(left, b, right, bottom),
+        rect(left, t, l, b),
+        rect(rr, t, right, b),
+    ]
+    .into_iter()
+    .filter(|r| r.width > 0 && r.height > 0)
+    .collect()
 }
 
 /// How far a spring that does not overshoot has got, `t` seconds after it
@@ -334,4 +369,14 @@ fn flight_endpoints() {
     assert_eq!(spring(0.), 0.);
     let steps: Vec<f32> = (0..=25).map(|i| spring(i as f32 / 100.)).collect();
     assert!(steps.is_sorted() && *steps.last().unwrap() > 0.995);
+    // Around a picture: the rest of the screen, and all of it without one.
+    let area = |rs: Vec<Rectangle>| {
+        rs.iter()
+            .map(|r| u32::from(r.width) * u32::from(r.height))
+            .sum::<u32>()
+    };
+    let all = rect(0, 0, 100, 50);
+    assert_eq!(area(around(all, rect(10, 10, 20, 20))), 100 * 50 - 20 * 20);
+    assert_eq!(area(around(all, rect(-5, 40, 20, 20))), 100 * 50 - 15 * 10);
+    assert_eq!(area(around(all, rect(200, 0, 5, 5))), 100 * 50);
 }

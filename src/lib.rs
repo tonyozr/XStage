@@ -419,7 +419,9 @@ impl App {
             if let Some((_, r)) = self.home.filter(|h| h.0 == id) {
                 self.x.place(id, r.x, r.y)?;
             }
-            self.transitions.prepare(&self.x, id, None);
+            // The window manager's own animation does not cross the screen.
+            let place = self.ui.bounds.get(&id).copied();
+            self.transitions.prepare(&self.x, id, place);
             if self.x.hide(id).is_ok() {
                 self.scenes.owned.insert(id);
             }

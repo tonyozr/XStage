@@ -75,6 +75,14 @@ impl Canvas {
         }))
     }
 
+    /// Makes `area` see-through.
+    pub fn clear(&self, area: &[Rectangle]) -> Result<()> {
+        let none = render::Color::default();
+        self.c
+            .render_fill_rectangles(PictOp::SRC, self.picture, none, area)?;
+        Ok(())
+    }
+
     pub fn clip(&self, area: &[Rectangle]) -> Result<()> {
         self.c
             .render_set_picture_clip_rectangles(self.picture, 0, 0, area)?;
