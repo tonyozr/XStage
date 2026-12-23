@@ -6,7 +6,7 @@ use crate::{
     picture::Picture,
     scenes::{Id, Scenes},
     shot::Canvas,
-    x::{Image, Preview, X},
+    x::{Area, Image, Preview, X},
 };
 use std::time::{Duration, Instant};
 use std::{collections::HashMap, env};
@@ -36,8 +36,10 @@ const RADIUS: u16 = 7;
 const REACH: i16 = 3;
 /// Windows snaps what is dropped at the very edge.
 const SNAP: i16 = if cfg!(windows) { 2 } else { -1 };
-/// Out of sight, left of the screen.
+/// Out of sight, left of the monitor.
 const AWAY: i32 = -(WIDTH as i32) - 2;
+/// Out of sight wherever other monitors are.
+const FAR: i32 = -20000;
 const MENU: (u16, u16) = (150, 66);
 /// Where the menu's second item starts.
 pub const MENU_SPLIT: i16 = 33;
@@ -152,7 +154,8 @@ pub enum Drop {
 pub struct Ui {
     pub bounds: HashMap<Id, Rectangle>,
     pub overlap: bool,
-    height: i32,
+    /// The monitor the cards were laid out on.
+    area: Area,
     hidden: bool,
     hover: Option<Id>,
     /// The frame of the card under the pointer.
@@ -202,7 +205,7 @@ impl Ui {
         let mut ui = Self {
             bounds: HashMap::new(),
             overlap: false,
-            height: 0,
+            area: Area::default(),
             hidden: false,
             hover: None,
             accent: x.accent().unwrap_or(accent::DEFAULT),
@@ -253,7 +256,7 @@ impl Ui {
         self.motion.clear();
         self.drag = None;
         self.hover = None;
-        self.height = 0;
+        self.area = Area::default();
         self.menu_open = false;
         // The tray icon's depth follows the cards'.
         if self.icon != 0 {
@@ -424,8 +427,7 @@ impl Ui {
 
     pub fn layout(&mut self, x: &X, s: &Scenes, flights: &[Id]) -> Result<()> {
         let cards = s.cards();
-        let h = i32::from(x.c.get_geometry(x.root)?.reply()?.height);
-        if self.height == h
+        if self.area == x.area
             && self
                 .cards
                 .iter()
@@ -439,7 +441,7 @@ impl Ui {
             self.hover = None;
             self.hold = Instant::now();
         }
-        self.height = h;
+        self.area = x.area;
         // A card that goes leaves its window to one that comes: opening a
         // window holds up PawShell's server in the middle of a reveal.
         let (mut old, mut spare): (Vec<_>, Vec<_>) = std::mem::take(&mut self.cards)
@@ -451,9 +453,9 @@ impl Ui {
         let heights: Vec<i32> = (cards.iter())
             .map(|c| spot(self.images.get(&c.0)).height.into())
             .collect();
-        let tops = stack(&heights, h);
+        let tops = stack(&heights, x.area.height.into());
         for (i, (id, name, group)) in cards.into_iter().enumerate() {
-            let target = tops[i] + heights[i] - i32::from(BOTTOM);
+            let target = i32::from(x.area.y) + tops[i] + heights[i] - i32::from(BOTTOM);
             for &id in group.iter().take(ICONS) {
                 self.icons.entry(id).or_insert_with(|| icon::load(x, id));
             }
@@ -474,8 +476,10 @@ impl Ui {
                         w
                     }
                 };
-                x.c.configure_window(w, &ConfigureWindowAux::new().x(AWAY).y(target))?;
-                (w, AWAY, target)
+                let left = i32::from(x.area.x) + AWAY;
+                let place = ConfigureWindowAux::new().x(Self::seen(x, left)).y(target);
+                x.c.configure_window(w, &place)?;
+                (w, left, target)
             };
             self.cards.push(Card { w, id, name, group });
             self.motion.push(Motion {
@@ -500,6 +504,7 @@ impl Ui {
         let card = self.cards.iter().find(|c| c.id == id)?;
         let motion = self.motion.iter().find(|m| m.w == card.w)?;
         let mut r = spot(self.images.get(&id));
+        r.x += self.area.x;
         r.y += motion.target as i16;
         Some(r)
     }
@@ -509,8 +514,8 @@ impl Ui {
             if let Some(card) = self.cards.iter().find(|c| c.id == id)
                 && let Some(m) = self.motion.iter_mut().find(|m| m.w == card.w)
             {
-                (m.left, m.top) = (0, m.target);
-                let place = ConfigureWindowAux::new().x(0).y(m.target);
+                (m.left, m.top) = (self.area.x.into(), m.target);
+                let place = ConfigureWindowAux::new().x(m.left).y(m.target);
                 x.c.configure_window(m.w, &place)?;
             }
         }
@@ -527,8 +532,40 @@ impl Ui {
         Ok(())
     }
 
+    /// Whether another monitor is left of this one: cards on their way out
+    /// would be seen there, so they just come and go.
+    fn walled(x: &X) -> bool {
+        let a = x.area;
+        let beside = |m: &Area| {
+            let ends = |r: &Area| i32::from(r.y) + i32::from(r.height);
+            m.x < a.x && i32::from(m.y) < ends(&a) && i32::from(a.y) < ends(m)
+        };
+        x.monitors.iter().any(beside)
+    }
+    /// Where a card is put for a place that may be left of the monitor.
+    fn seen(x: &X, left: i32) -> i32 {
+        if left < x.area.x.into() && Self::walled(x) {
+            FAR
+        } else {
+            left
+        }
+    }
+    /// A point as seen from the monitor's left edge; far from it on others.
+    pub fn local(&self, (x, y): (i16, i16)) -> (i16, i16) {
+        let a = self.area;
+        let inside = |v: i16, start: i16, length: u16| {
+            (0..i32::from(length)).contains(&(i32::from(v) - i32::from(start)))
+        };
+        if inside(x, a.x, a.width) && inside(y, a.y, a.height) {
+            (x - a.x, y)
+        } else {
+            (i16::MAX, y)
+        }
+    }
+
     /// What a window dropped at this point goes to, if it is the strip's.
-    pub fn drop_at(&self, (x, y): (i16, i16)) -> Option<Drop> {
+    pub fn drop_at(&self, at: (i16, i16)) -> Option<Drop> {
+        let (x, y) = self.local(at);
         if self.hidden || x <= SNAP || x > WIDTH as i16 {
             return None;
         }
@@ -542,9 +579,10 @@ impl Ui {
     /// The strip while a window is dragged: it stays as it is, comes out for
     /// one that is brought there, and frames the card below.
     fn guide(&mut self, x: &X, at: (i16, i16)) -> Result<()> {
-        self.outside |= at.0 > WIDTH as i16;
+        let left = self.local(at).0;
+        self.outside |= left > WIDTH as i16;
         let near = if self.outside { WIDTH as i16 } else { REACH };
-        let out = self.hidden && at.0 <= near;
+        let out = self.hidden && left <= near;
         self.hidden &= !out;
         let drop = self.drop_at(at);
         let entered = drop.is_some() && self.drop.is_none();
@@ -587,7 +625,7 @@ impl Ui {
             {
                 self.moving = false;
                 let place = ConfigureWindowAux::new()
-                    .x(i32::from(p.root_x) - i32::from(drag.x))
+                    .x(i32::from(self.area.x) + i32::from(p.root_x) - i32::from(drag.x))
                     .y(m.target + i32::from(p.root_y) - i32::from(drag.y))
                     .stack_mode(StackMode::ABOVE);
                 x.c.configure_window(card.w, &place)?;
@@ -604,13 +642,14 @@ impl Ui {
         self.next_pointer = now + Duration::from_millis(30);
         let p = x.c.query_pointer(x.root)?.reply()?;
         let hover = self.cards.iter().find(|c| c.w == p.child).map(|c| c.w);
-        let inside = p.root_x <= WIDTH as i16;
+        let left = self.local((p.root_x, p.root_y)).0;
+        let inside = left <= WIDTH as i16;
         if inside && !self.hidden {
             self.hold = self.hold.max(now + Duration::from_millis(150));
         }
         let hidden = self.overlap
             && now >= self.hold
-            && p.root_x > if self.hidden { REACH } else { WIDTH as i16 };
+            && left > if self.hidden { REACH } else { WIDTH as i16 };
         if hidden == self.hidden && hover == self.hover {
             return Ok(());
         }
@@ -628,6 +667,7 @@ impl Ui {
         }
         let elapsed = now.saturating_duration_since(self.since).as_secs_f32();
         self.moving = false;
+        let walled = Self::walled(x);
         let awaited = self.cards.iter().filter(|c| self.awaited.contains(&c.id));
         let awaited: Vec<Id> = awaited.map(|c| c.w).collect();
         for (i, m) in self.motion.iter().enumerate() {
@@ -635,16 +675,19 @@ impl Ui {
                 self.moving = true;
                 continue;
             }
-            let dest = if self.hidden { AWAY } else { 0 };
+            let dest = i32::from(self.area.x) + if self.hidden { AWAY } else { 0 };
             let distance = (dest - m.left).abs();
             let delay = if distance > 100 { i as f32 * 0.009 } else { 0. };
-            let t = ((elapsed - delay) / 0.17).clamp(0., 1.);
+            let mut t = ((elapsed - delay) / 0.17).clamp(0., 1.);
+            if walled && dest != m.left {
+                t = 1.;
+            }
             let ease = 1. - (1. - t).powi(3);
             let lerp = |a: i32, b: i32| a + ((b - a) as f32 * ease).round() as i32;
             x.c.configure_window(
                 m.w,
                 &ConfigureWindowAux::new()
-                    .x(lerp(m.left, dest))
+                    .x(Self::seen(x, lerp(m.left, dest)))
                     .y(lerp(m.top, m.target)),
             )?;
             self.moving |= t < 1.;

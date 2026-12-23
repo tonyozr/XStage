@@ -94,8 +94,10 @@ The last choice is kept in `$XDG_STATE_HOME/xstage/enabled` (by default
 
 ## Limits
 
-- One monitor layout: XStage treats the screen as a whole and shows the cards at
-  its left edge.
+- XStage is made for a single monitor. With several, each has scenes and cards of
+  its own, at its left edge. This has got little testing.
+- Beside another monitor on the left, cards appear and disappear at once instead
+  of sliding.
 - The screen has to be 24-bit TrueColor.
 - Pictures on cards are not live. They are taken when a window appears, when it
   becomes active and before it is minimized.

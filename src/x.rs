@@ -9,6 +9,7 @@ use x11rb::{
     connection::Connection,
     protocol::{
         present::{self, ConnectionExt as _},
+        randr::ConnectionExt as _,
         xproto::*,
     },
     rust_connection::RustConnection,
@@ -16,7 +17,8 @@ use x11rb::{
 };
 x11rb::atom_manager! {
     pub Atoms: AtomsCookie {
-        _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_WM_DESKTOP, _NET_CURRENT_DESKTOP,
+        _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING, _NET_WM_DESKTOP, _NET_CURRENT_DESKTOP,
+        _NET_DESKTOP_VIEWPORT, _PAW_SHOWN_DESKTOPS,
         _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DOCK,
         _NET_WM_NAME, _NET_WM_ICON_GEOMETRY, _NET_MOVERESIZE_WINDOW, _NET_RESTACK_WINDOW, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
@@ -43,6 +45,49 @@ pub struct X {
     pub formats: Option<Formats>,
     /// The server tells of frames (Present).
     presents: bool,
+    /// The monitors, the primary first, and the one this is for.
+    pub monitors: Vec<Area>,
+    pub area: Area,
+}
+/// The place of a monitor, or of something on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Area {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+}
+/// How far a rectangle's middle is from a monitor, squared.
+fn off(monitor: Area, r: Area) -> i64 {
+    let along = |start: i16, length: u16, at: i16, size: u16| {
+        let middle = i64::from(at) + i64::from(size) / 2;
+        let start = i64::from(start);
+        middle - middle.clamp(start, start + i64::from(length.max(1)) - 1)
+    };
+    let dx = along(monitor.x, monitor.width, r.x, r.width);
+    let dy = along(monitor.y, monitor.height, r.y, r.height);
+    dx * dx + dy * dy
+}
+/// The monitor a window is on, by its middle; the nearest if on none.
+fn holder(monitors: &[Area], r: Area) -> Option<Area> {
+    monitors.iter().min_by_key(|m| off(**m, r)).copied()
+}
+
+#[test]
+fn a_window_is_on_the_monitor_with_its_middle() {
+    let at = |x, y, width, height| Area {
+        x,
+        y,
+        width,
+        height,
+    };
+    let all = [at(0, 0, 1000, 600), at(1000, 100, 800, 500)];
+    assert_eq!(holder(&all, at(400, 50, 1100, 100)), Some(all[0]));
+    assert_eq!(holder(&all, at(600, 50, 1100, 200)), Some(all[1]));
+    // Reaching far out, and on none.
+    assert_eq!(holder(&all, at(1700, 550, 900, 900)), Some(all[1]));
+    assert_eq!(holder(&all, at(-900, 0, 100, 100)), Some(all[0]));
+    assert_eq!(holder(&[], at(0, 0, 1, 1)), None);
 }
 fn app_label(class: &str, instance: &str, title: &str) -> String {
     for raw in [class, instance] {
@@ -160,12 +205,79 @@ impl X {
             paw,
             tray,
             singleton,
+            monitors: vec![],
+            area: Area::default(),
         };
+        x.monitors = x.read_monitors()?;
+        x.area = x.monitors[0];
         x.check_compositor()?;
         // Tells of a change of virtual desktops.
         let changes = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
         x.c.change_window_attributes(root, &changes)?;
         Ok(x)
+    }
+    /// The monitors there are, the primary first.
+    pub fn read_monitors(&self) -> Result<Vec<Area>> {
+        let told = || -> Result<Vec<Area>> {
+            let known = self.c.query_extension(b"RANDR")?.reply()?.present;
+            let version = known
+                .then(|| self.c.randr_query_version(1, 5))
+                .transpose()?;
+            let Some(version) = version.map(|v| v.reply()).transpose()? else {
+                return Ok(vec![]);
+            };
+            if (version.major_version, version.minor_version) < (1, 5) {
+                return Ok(vec![]);
+            }
+            let mut all = self
+                .c
+                .randr_get_monitors(self.root, true)?
+                .reply()?
+                .monitors;
+            all.sort_by_key(|m| !m.primary);
+            let mut found = vec![];
+            for m in all {
+                let area = Area {
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
+                };
+                // Two may show the same.
+                if !found.contains(&area) && area.width > 0 && area.height > 0 {
+                    found.push(area);
+                }
+            }
+            Ok(found)
+        };
+        let found = told().unwrap_or_default();
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        let root = self.c.get_geometry(self.root)?.reply()?;
+        Ok(vec![Area {
+            x: 0,
+            y: 0,
+            width: root.width,
+            height: root.height,
+        }])
+    }
+    /// Whether a window of these bounds is on this monitor.
+    pub fn holds(&self, r: Rectangle) -> bool {
+        let r = Area {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        };
+        holder(&self.monitors, r).is_none_or(|m| m == self.area)
+    }
+    /// The windows on the screen, the topmost first.
+    pub fn stacking(&self) -> Vec<Id> {
+        let all = self.values(self.root, self.a._NET_CLIENT_LIST_STACKING);
+        let mut all = all.unwrap_or_default();
+        all.reverse();
+        all
     }
     /// Whether 32-bit windows are see-through now. True when that changed.
     pub fn check_compositor(&mut self) -> Result<bool> {
@@ -348,13 +460,28 @@ impl X {
                 .unwrap_or_default()
                 .contains(&self.a.WM_TAKE_FOCUS)
     }
-    /// The virtual desktop shown.
+    /// The virtual desktop shown on this monitor. They are common to all
+    /// monitors, unless the viewports tell each one's monitor by its corner.
     pub fn desk(&self) -> Option<u32> {
-        self.first(self.root, self.a._NET_CURRENT_DESKTOP)
+        let a = &self.a;
+        let current = self.first(self.root, a._NET_CURRENT_DESKTOP);
+        if self.monitors.len() < 2 {
+            return current;
+        }
+        let words = |atom| self.values(self.root, atom).unwrap_or_default();
+        let corners = words(a._NET_DESKTOP_VIEWPORT);
+        let corner = |n: u32| {
+            let at = n as usize * 2;
+            Some((*corners.get(at)? as i32, *corners.get(at + 1)? as i32))
+        };
+        let here = (i32::from(self.area.x), i32::from(self.area.y));
+        let shown = current.into_iter().chain(words(a._PAW_SHOWN_DESKTOPS));
+        let mut own = shown.filter(|n| corner(*n) == Some(here));
+        own.next().or(current)
     }
     pub fn clients(&self) -> Result<Vec<Client>> {
         let a = &self.a;
-        let desk = self.first(self.root, a._NET_CURRENT_DESKTOP);
+        let desk = self.desk();
         let mut clients = vec![];
         for id in self.values(self.root, a._NET_CLIENT_LIST)? {
             if !self.paw

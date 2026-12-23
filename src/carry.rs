@@ -13,8 +13,8 @@ pub struct Carry {
     /// The one that moves, and where it was.
     carried: Option<(Id, Rectangle)>,
     next: Option<Instant>,
-    /// Where the button went down, from the left.
-    pub pressed: i16,
+    /// Where the button went down.
+    pub pressed: (i16, i16),
 }
 
 pub struct Pointer {
@@ -52,6 +52,11 @@ impl Carry {
         }))
     }
 
+    /// The button is down: something may be on its way.
+    pub fn held(&self) -> bool {
+        self.start.is_some()
+    }
+
     /// Goes on with what the pointer does. `bounds` tells where a window on
     /// the screen is.
     pub fn step(
@@ -62,7 +67,7 @@ impl Carry {
     ) -> Step {
         let Some(start) = &self.start else {
             if p.held {
-                self.pressed = p.root_x;
+                self.pressed = (p.root_x, p.root_y);
                 let place = |&id: &Id| Some((id, bounds(id)?));
                 self.start = Some(group.iter().filter_map(place).collect());
             }

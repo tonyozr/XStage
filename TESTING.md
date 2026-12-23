@@ -44,6 +44,9 @@ The files in `checks` are examples to be copied into a scratch copy of
   virtual desktops with mock windows: scenes are whole after going there and
   back, windows are seen before they fly to their cards, a short visit touches
   nothing.
+- `checks/monitors.rs`, likewise, as `monitors`. Two monitors with mock windows:
+  each has a scene of its own, a window dragged over joins one there, and a
+  monitor that goes leaves its windows to the other.
 
 ## What has been tested
 

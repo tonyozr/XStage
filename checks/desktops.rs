@@ -59,6 +59,7 @@ impl Native for Host {
         Some(Desktops {
             current: self.0.lock().unwrap().desk,
             names: vec!["One".into(), "Two".into()],
+            own: None,
         })
     }
     fn desktop_of(&self, id: u64) -> Option<u32> {

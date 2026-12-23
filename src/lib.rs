@@ -22,11 +22,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use ui::{Ui, status};
-use x::X;
+use x::{Area, X};
 use x11rb::{
     connection::Connection,
     protocol::{Event, xproto::*},
@@ -68,7 +68,19 @@ struct Arrival {
     /// Active at once: somebody went there for this window.
     chosen: Option<Id>,
 }
+/// What the stages of all monitors have in common.
+struct Shared {
+    enabled: AtomicBool,
+    stop: AtomicBool,
+}
+/// The stage of one monitor: scenes and cards of its own. The first is on
+/// the primary monitor, has the tray icon and is told what to do; each of
+/// the others runs in a thread, on a connection of its own.
 struct App {
+    shared: Arc<Shared>,
+    first: bool,
+    /// The first one's: the other monitors' stages.
+    others: Vec<(Area, JoinHandle<()>)>,
     x: X,
     ui: Ui,
     control: Id,
@@ -95,6 +107,38 @@ struct App {
     pending: VecDeque<Event>,
 }
 impl App {
+    /// The stage of the monitor at `area`.
+    fn new(mut x: X, area: Area, shared: Arc<Shared>, first: bool) -> Result<Self> {
+        x.area = area;
+        let started = Instant::now();
+        let ui = Ui::new(&x, shared.enabled.load(Ordering::Relaxed))?;
+        let trail = reveal::Overlay::new(&x, "XStage trail")?;
+        let overlay = reveal::Overlay::new(&x, "XStage reveal")?;
+        Ok(App {
+            shared,
+            first,
+            others: vec![],
+            control: if first { 0 } else { x.window(1, 1, false)? },
+            path: state_file()?,
+            x,
+            ui,
+            scenes: Scenes::default(),
+            transitions: Default::default(),
+            reveal: None,
+            overlay,
+            leaving: None,
+            carry: Default::default(),
+            home: None,
+            trail,
+            started,
+            settle: started,
+            desk: None,
+            arrival: None,
+            look: false,
+            frame: false,
+            pending: VecDeque::new(),
+        })
+    }
     fn publish(&self) -> Result<()> {
         self.x.c.change_property32(
             PropMode::REPLACE,
@@ -129,8 +173,7 @@ impl App {
         self.carry = Default::default();
         self.ui.layout(&self.x, &self.scenes, &[])
     }
-    fn toggle(&mut self) -> Result<()> {
-        let on = !self.ui.enabled;
+    fn switch(&mut self, on: bool) -> Result<()> {
         if !on {
             self.reset()?;
         }
@@ -138,7 +181,53 @@ impl App {
         if on {
             self.refresh(None, 0)?;
         }
-        self.publish()?;
+        self.publish()
+    }
+    /// Keeps up with the monitors. False if this stage's is gone.
+    fn follow_monitors(&mut self) -> Result<bool> {
+        let all = self.x.read_monitors()?;
+        if all != self.x.monitors {
+            self.x.monitors = all;
+        }
+        let all = &self.x.monitors;
+        if !self.first {
+            // The primary one is the first stage's.
+            return Ok(all[1..].contains(&self.x.area));
+        }
+        self.x.area = all[0];
+        self.others.retain(|(_, stage)| !stage.is_finished());
+        for &area in &all[1..] {
+            if self.others.iter().any(|(known, _)| *known == area) {
+                continue;
+            }
+            let shared = self.shared.clone();
+            let stage = thread::spawn(move || {
+                let stop = shared.clone();
+                let run = || App::new(X::open()?, area, shared, false)?.run();
+                if let Err(e) = run()
+                    && !stop.stop.load(Ordering::Relaxed)
+                {
+                    eprintln!("The stage of another monitor ended: {e}");
+                }
+            });
+            self.others.push((area, stage));
+        }
+        Ok(true)
+    }
+    /// The windows on this monitor. One that is away stays where it was.
+    fn mine(&self, mut clients: Vec<scenes::Client>) -> Vec<scenes::Client> {
+        if self.x.monitors.len() > 1 {
+            clients.retain(|w| {
+                (w.hidden && self.scenes.index(w.id).is_some())
+                    || self.x.bounds(w.id).is_ok_and(|r| self.x.holds(r))
+            });
+        }
+        clients
+    }
+    fn toggle(&mut self) -> Result<()> {
+        let on = !self.ui.enabled;
+        self.shared.enabled.store(on, Ordering::Relaxed);
+        self.switch(on)?;
         let temp = self
             .path
             .with_extension(format!("tmp-{}", std::process::id()));
@@ -351,7 +440,7 @@ impl App {
             carry::Step::Nothing => {}
             carry::Step::Carried => {
                 self.ui.carried = Some((p.root_x, p.root_y));
-                self.ui.outside |= self.carry.pressed > ui::WIDTH as i16;
+                self.ui.outside |= self.ui.local(self.carry.pressed).0 > ui::WIDTH as i16;
             }
             carry::Step::Dropped(id, home) => {
                 let onto = match self.ui.drop_at((p.root_x, p.root_y)) {
@@ -411,7 +500,12 @@ impl App {
         if self.travels()? {
             return Ok(());
         }
-        let clients = self.x.clients()?;
+        let several = self.x.monitors.len() > 1;
+        if several && self.carry.held() {
+            // One dragged to another monitor is there once it is let go.
+            return Ok(());
+        }
+        let clients = self.mine(self.x.clients()?);
         // Changed while they were read: they may be of either desktop.
         if self.desk != self.x.desk() {
             self.look = true;
@@ -428,11 +522,15 @@ impl App {
         }
         let previous = self.scenes.active;
         let mut flights = self.scenes.sync(&clients);
+        let mut quiet = false;
         if arrived && explicit.is_none() {
             // The window that was active there, unless another was asked
             // for. The system may have picked any of them.
             let there = |id: &Id| clients.iter().any(|w| w.id == *id && !w.hidden);
-            let chosen = arrival.and_then(|a| a.chosen).filter(there);
+            let chosen = arrival.and_then(|a| a.chosen);
+            // It is on another monitor and keeps the keyboard.
+            quiet = several && chosen.is_some_and(|id| !there(&id));
+            let chosen = chosen.filter(there);
             explicit = chosen.or(self.scenes.active.filter(there));
         }
         self.ui
@@ -465,6 +563,15 @@ impl App {
             }
             self.scenes.select(id);
         }
+        if several && self.scenes.active.is_none() {
+            // The keyboard may be on another monitor all the time.
+            let seen = |id: &Id| clients.iter().any(|w| w.id == *id && !w.hidden);
+            if let Some(top) = self.x.stacking().into_iter().find(seen)
+                && self.scenes.leaving != Some(top)
+            {
+                self.scenes.select(top);
+            }
+        }
         let (show, hide) = self.scenes.changes(&clients, explicit);
         if previous.is_some() || self.home.is_some() || arrived {
             flights.extend_from_slice(&hide);
@@ -492,8 +599,8 @@ impl App {
             .filter(|w| !w.hidden && !hide.contains(&w.id))
         {
             if let Ok(r) = self.x.bounds(w.id) {
-                self.ui.overlap |= i32::from(r.x) < i32::from(ui::EDGE) + 10
-                    && i32::from(r.x) + i32::from(r.width) > 0;
+                let left = i32::from(r.x) - i32::from(self.x.area.x);
+                self.ui.overlap |= left < i32::from(ui::EDGE) + 10 && left + i32::from(r.width) > 0;
                 self.ui.bounds.insert(w.id, r);
             }
             // Native minimize notifications arrive after the drawable disappears.
@@ -536,7 +643,7 @@ impl App {
                 self.ui.bounds.insert(id, r);
             }
         }
-        if let Some(id) = explicit.filter(|id| show.contains(id))
+        if let Some(id) = explicit.filter(|id| !quiet && show.contains(id))
             && let Some(from) = self.ui.slot(id)
             && let Some(mut flight) = {
                 let mut group = show.clone();
@@ -554,7 +661,7 @@ impl App {
                 shown: None,
             });
         } else if changed || explicit.is_some() {
-            self.show(show, explicit, time);
+            self.show(show, explicit.filter(|_| !quiet), time);
         }
         self.ui.layout(&self.x, &self.scenes, &flights)?;
         if let Some(l) = &mut self.leaving {
@@ -595,7 +702,9 @@ impl App {
             Event::DestroyNotify(e) if e.window == self.ui.icon => self.ui.icon = 0,
             Event::PresentCompleteNotify(_) => self.frame = true,
             Event::PropertyNotify(e)
-                if e.window == self.x.root && e.atom == self.x.a._NET_CURRENT_DESKTOP =>
+                if e.window == self.x.root
+                    && [self.x.a._NET_CURRENT_DESKTOP, self.x.a._PAW_SHOWN_DESKTOPS]
+                        .contains(&e.atom) =>
             {
                 self.look = true;
             }
@@ -632,7 +741,8 @@ impl App {
                 if e.detail == 1
                     && let Some(drag) = self.ui.drag.take()
                 {
-                    if e.root_x.saturating_sub(drag.x) > 40 && e.root_x > ui::WIDTH as i16 {
+                    let left = self.ui.local((e.root_x, e.root_y)).0;
+                    if e.root_x.saturating_sub(drag.x) > 40 && left > ui::WIDTH as i16 {
                         self.scenes.pull(drag.id);
                     } else if drag.moved(e.root_x, e.root_y) {
                         // Neither a click nor a drop: the card goes back.
@@ -650,14 +760,20 @@ impl App {
         Ok(true)
     }
     fn run(&mut self) -> Result<()> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let signal = stop.clone();
-        ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
         self.publish()?;
-        self.ui.dock(&self.x)?;
+        if self.first {
+            self.ui.dock(&self.x)?;
+        }
+        if !self.follow_monitors()? {
+            return Ok(());
+        }
         let mut next = Instant::now();
         let mut check_tray = Instant::now() + Duration::from_secs(1);
-        while !stop.load(Ordering::Relaxed) {
+        while !self.shared.stop.load(Ordering::Relaxed) {
+            let enabled = self.shared.enabled.load(Ordering::Relaxed);
+            if enabled != self.ui.enabled {
+                self.switch(enabled)?;
+            }
             if !self.events()? {
                 return Ok(());
             }
@@ -687,7 +803,12 @@ impl App {
                     self.ui.rebuild(&self.x)?;
                 }
                 self.ui.follow_accent(&self.x)?;
-                self.ui.dock(&self.x)?;
+                if self.first {
+                    self.ui.dock(&self.x)?;
+                }
+                if !self.follow_monitors()? {
+                    return Ok(());
+                }
                 check_tray = now + Duration::from_secs(1);
             }
             if !self.rest(frame)? {
@@ -700,6 +821,12 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.restore();
+        if self.first {
+            self.shared.stop.store(true, Ordering::Relaxed);
+            for (_, stage) in self.others.drain(..) {
+                let _ = stage.join();
+            }
+        }
     }
 }
 
@@ -707,7 +834,6 @@ impl Drop for App {
 /// `enabled`: whether it manages windows from the first start, before the
 /// user has turned it on or off.
 pub fn run(enabled: bool) -> Result<()> {
-    let started = Instant::now();
     let arg = env::args().nth(1);
     let command = match arg.as_deref() {
         None => RELAUNCH,
@@ -754,30 +880,15 @@ pub fn run(enabled: bool) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => enabled,
         Err(e) => return Err(e.into()),
     };
-    let ui = Ui::new(&x, saved)?;
-    let trail = reveal::Overlay::new(&x, "XStage trail")?;
-    let overlay = reveal::Overlay::new(&x, "XStage reveal")?;
-    let mut app = App {
-        x,
-        ui,
-        control,
-        scenes: Scenes::default(),
-        transitions: Default::default(),
-        reveal: None,
-        overlay,
-        leaving: None,
-        carry: Default::default(),
-        home: None,
-        trail,
-        started,
-        path,
-        settle: started,
-        desk: None,
-        arrival: None,
-        look: false,
-        frame: false,
-        pending: VecDeque::new(),
-    };
+    let shared = Arc::new(Shared {
+        enabled: AtomicBool::new(saved),
+        stop: AtomicBool::new(false),
+    });
+    let signal = shared.clone();
+    ctrlc::set_handler(move || signal.stop.store(true, Ordering::Relaxed))?;
+    let area = x.area;
+    let mut app = App::new(x, area, shared, true)?;
+    app.control = control;
     if command == TOGGLE {
         app.toggle()?;
     }
