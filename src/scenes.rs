@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 pub type Id = u32;
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -7,6 +10,24 @@ pub struct Client {
     pub label: String,
     pub hidden: bool,
 }
+/// What is known of a window that is not here: it went to another virtual
+/// desktop, or was not listed for a moment. In memory only.
+#[derive(Debug)]
+struct Past {
+    app: String,
+    /// The windows of its scene then, itself too.
+    group: Vec<Id>,
+    /// The place of the scene among the others, and its own there.
+    rank: (usize, usize),
+    active: bool,
+    owned: bool,
+    since: Instant,
+}
+/// So many windows that went are remembered.
+const PAST: usize = 500;
+/// Windows minimized one after another within this went together.
+const TOGETHER: Duration = Duration::from_millis(1500);
+
 #[derive(Default, Debug)]
 pub struct Scenes {
     pub groups: Vec<Vec<Id>>,
@@ -19,6 +40,9 @@ pub struct Scenes {
     parked: HashSet<Id>,
     labels: HashMap<Id, String>,
     apps: HashMap<Id, String>,
+    past: HashMap<Id, Past>,
+    /// Minimized last, out of the current scene.
+    split: Option<(Instant, Vec<Id>)>,
 }
 
 impl Scenes {
@@ -33,6 +57,7 @@ impl Scenes {
     }
     pub fn sync(&mut self, clients: &[Client]) -> Vec<Id> {
         let live: HashSet<_> = clients.iter().map(|w| w.id).collect();
+        self.remember(&live);
         let fallback = self
             .current()
             .and_then(|i| self.groups[i].iter().copied().find(|w| live.contains(w)));
@@ -68,13 +93,36 @@ impl Scenes {
                     for &id in &minimized {
                         self.groups.insert(i + 1, vec![id]);
                     }
+                    let now = Instant::now();
+                    let mut all = minimized.clone();
+                    if let Some((at, before)) = self.split.take()
+                        && now - at < TOGETHER
+                    {
+                        all.extend(before);
+                    }
+                    self.split = Some((now, all));
                 } else {
-                    // A desktop-wide minimize keeps the scene intact.
+                    // A desktop-wide minimize keeps the scene intact, also
+                    // when it was seen halfway.
+                    if let Some((at, before)) = self.split.take()
+                        && at.elapsed() < TOGETHER
+                    {
+                        let mates = &self.groups[i];
+                        let back: Vec<Id> = (before.into_iter())
+                            .filter(|id| self.parked.contains(id) && !mates.contains(id))
+                            .collect();
+                        self.groups[i].splice(0..0, back.iter().copied());
+                        for (at, group) in self.groups.iter_mut().enumerate() {
+                            group.retain(|id| at == i || !back.contains(id));
+                        }
+                        self.groups.retain(|g| !g.is_empty());
+                    }
                     self.active = None;
                 }
             }
         }
         self.visible = visible;
+        self.recall(clients);
         for w in clients {
             self.labels.insert(w.id, w.label.clone());
             if self.apps.contains_key(&w.id) {
@@ -96,6 +144,80 @@ impl Scenes {
             self.apps.insert(w.id, w.app.clone());
         }
         minimized
+    }
+    /// Keeps what is known of the windows no longer there.
+    fn remember(&mut self, live: &HashSet<Id>) {
+        let since = Instant::now();
+        for (i, group) in self.groups.iter().enumerate() {
+            for (at, id) in group
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| !live.contains(id))
+            {
+                let past = Past {
+                    app: self.app(*id).to_owned(),
+                    group: group.clone(),
+                    rank: (i, at),
+                    active: self.active == Some(*id),
+                    owned: self.owned.contains(id),
+                    since,
+                };
+                self.past.insert(*id, past);
+            }
+        }
+        if self.past.len() > PAST {
+            let mut ages: Vec<_> = self.past.values().map(|p| p.since).collect();
+            ages.sort();
+            let oldest = ages[ages.len() - PAST];
+            self.past.retain(|_, p| p.since >= oldest);
+        }
+    }
+    /// Puts windows that are back into the scenes they were in, whatever
+    /// other windows their applications have.
+    fn recall(&mut self, clients: &[Client]) {
+        let mut back: Vec<(&Client, Past)> = (clients.iter())
+            .filter(|w| !self.apps.contains_key(&w.id))
+            .filter_map(|w| Some((w, self.past.remove(&w.id)?)))
+            // Another window may have got the number since.
+            .filter(|(w, past)| past.app == w.app)
+            .collect();
+        back.sort_by_key(|(_, past)| past.rank);
+        // First what was there: it says where the current scene is now.
+        let mut current = self.current().map(|i| self.groups[i][0]);
+        for (w, past) in back {
+            let mates = |g: &Vec<Id>| g.iter().filter(|id| past.group.contains(id)).count();
+            let best = (0..self.groups.len()).max_by_key(|&i| mates(&self.groups[i]));
+            match best.filter(|&i| mates(&self.groups[i]) > 0) {
+                Some(i) => self.groups[i].push(w.id),
+                None => {
+                    let at = past.rank.0.min(self.groups.len());
+                    // The current scene stays the first.
+                    let first = current.is_some_and(|c| self.groups[0].contains(&c));
+                    self.groups.insert(at.max(first.into()), vec![w.id]);
+                }
+            }
+            if past.active && current.is_none() {
+                self.active = Some(w.id);
+                current = self.active;
+            }
+            if past.owned && w.hidden {
+                self.owned.insert(w.id);
+            }
+            self.apps.insert(w.id, w.app.clone());
+        }
+    }
+    /// Whether these are the windows it has.
+    pub fn is_of(&self, clients: &[Client]) -> bool {
+        clients.len() == self.apps.len() && clients.iter().all(|w| self.apps.contains_key(&w.id))
+    }
+    /// For another virtual desktop: all windows go, with their scenes
+    /// remembered. Tells which are to be shown again, for when they are
+    /// back.
+    pub fn part(&mut self) -> Vec<Id> {
+        let show = self.owned.drain().collect();
+        self.sync(&[]);
+        self.split = None;
+        show
     }
     pub fn shown(&mut self, id: Id) {
         self.owned.remove(&id);
@@ -249,6 +371,8 @@ mod tests {
         assert_eq!(s.sync(&clients), [2]);
         assert_eq!(s.groups, [vec![1, 3], vec![2]]);
         assert_eq!(s.active, Some(3));
+        // Some time later.
+        s.split = None;
         clients.iter_mut().for_each(|w| w.hidden = true);
         s.sync(&clients);
         assert_eq!(s.active, None);
@@ -256,6 +380,80 @@ mod tests {
         assert!(s.owned.is_empty());
         s.select(3);
         assert_eq!(s.changes(&clients, Some(3)).0, [1, 3]);
+    }
+    #[test]
+    fn scenes_come_back_with_their_desktop() {
+        let mut s = Scenes::default();
+        // Two windows of one app in two scenes, one of them with another.
+        let one = [c(1, "A"), c(2, "A"), c(3, "B"), c(4, "C")];
+        s.sync(&one);
+        s.select(3);
+        s.pull(2);
+        s.select(3);
+        s.owned.extend([1, 4]);
+        assert_eq!(s.groups, [vec![3, 2], vec![1], vec![4]]);
+        assert!(s.is_of(&one));
+        let other = [c(8, "A"), c(9, "B")];
+        assert!(!s.is_of(&other));
+        let mut show = s.part();
+        show.sort();
+        assert_eq!(show, [1, 4]);
+        assert!(s.groups.is_empty() && s.active.is_none() && s.owned.is_empty());
+        // Another desktop has scenes of its own.
+        s.sync(&other);
+        s.select(9);
+        s.pull(8);
+        assert_eq!(s.groups, [vec![9, 8]]);
+        assert!(s.part().is_empty());
+        // Back, in any order, with a new window and one less.
+        s.sync(&[c(5, "D"), c(2, "A"), c(1, "A"), c(3, "B")]);
+        assert_eq!(s.groups, [vec![3, 2], vec![1], vec![5]]);
+        assert_eq!(s.active, Some(3));
+        s.part();
+        s.sync(&other);
+        assert_eq!((&s.groups[..], s.active), (&[vec![9, 8]][..], Some(8)));
+    }
+    #[test]
+    fn a_window_unlisted_for_a_moment_keeps_its_scene() {
+        let mut s = Scenes::default();
+        let mut all = [c(1, "A"), c(2, "B"), c(3, "B"), c(4, "C")];
+        s.sync(&all);
+        s.select(1);
+        s.pull(2);
+        s.select(1);
+        s.owned.extend([3, 4]);
+        for id in [3, 4] {
+            all[id - 1].hidden = true;
+        }
+        s.sync(&all);
+        assert_eq!(s.groups, [vec![1, 2], vec![3], vec![4]]);
+        // Of the current scene, and of a card.
+        s.sync(&[all[0].clone(), all[3].clone()]);
+        assert_eq!(s.groups, [vec![1], vec![4]]);
+        s.sync(&all);
+        assert_eq!(s.groups, [vec![1, 2], vec![3], vec![4]]);
+        assert_eq!(s.active, Some(1));
+        assert_eq!(s.owned, HashSet::from([3, 4]), "minimized by us still");
+        // The number of a window that was closed goes to another app.
+        s.sync(&all[..1]);
+        s.sync(&[all[0].clone(), c(2, "C")]);
+        assert_eq!(s.groups, [vec![1], vec![2]]);
+    }
+    #[test]
+    fn a_scene_minimized_one_by_one_stays_whole() {
+        let mut s = Scenes::default();
+        let mut all = [c(1, "A"), c(2, "A"), c(3, "A"), c(4, "B")];
+        s.sync(&all);
+        s.select(3);
+        for id in [1, 2, 3] {
+            all[id - 1].hidden = true;
+            s.sync(&all);
+        }
+        assert_eq!(s.active, None);
+        assert_eq!(s.groups.len(), 2);
+        let mut whole = s.groups[0].clone();
+        whole.sort();
+        assert_eq!(whole, [1, 2, 3]);
     }
     #[test]
     fn put_back() {

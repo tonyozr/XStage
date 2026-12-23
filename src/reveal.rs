@@ -198,6 +198,7 @@ fn spring(t: f32) -> f32 {
 
 /// A window's picture between two places.
 struct Part {
+    id: Id,
     from: Rectangle,
     to: Rectangle,
     shot: Rc<Shot>,
@@ -247,6 +248,7 @@ impl Flight {
             let at = *ui.bounds.get(id)?;
             let shot = ui.images.get(id)?.whole()?;
             Some(Part {
+                id: *id,
                 from: at,
                 to: at,
                 shot,
@@ -267,13 +269,19 @@ impl Flight {
         }
     }
 
-    /// Sends the pictures to a card, from the start.
-    pub fn leave(&mut self, slot: Rectangle) {
-        for p in &mut self.parts {
-            p.to = within(slot, &p.shot);
-        }
+    /// Sends each picture to the card `slot` tells for its window, from the
+    /// start. Those without one go at once; false if none is left.
+    pub fn leave(&mut self, slot: impl Fn(Id) -> Option<Rectangle>) -> bool {
+        self.parts.retain_mut(|p| {
+            let slot = slot(p.id);
+            if let Some(slot) = slot {
+                p.to = within(slot, &p.shot);
+            }
+            slot.is_some()
+        });
         self.started = None;
         self.drawn = false;
+        !self.parts.is_empty()
     }
 
     fn show(&self, x: &X, overlay: &mut Overlay, ease: f32, opacity: f32) -> Result<()> {
@@ -342,10 +350,11 @@ impl Reveal {
     pub const HOLD: Duration = Duration::from_millis(150);
 }
 
-/// A scene that left the stage on its way to its card.
+/// Scenes that left the stage on their way to their cards.
 pub struct Leaving {
     pub flight: Flight,
-    pub id: Id,
+    /// Each window with the one its card shows.
+    pub cards: Vec<(Id, Id)>,
     pub landed: Option<Instant>,
 }
 impl Leaving {

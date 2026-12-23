@@ -31,7 +31,7 @@ takes about 20 seconds.
 ### With PawShell's modules
 
 The files in `checks` are examples to be copied into a scratch copy of
-[PawShell](https://github.com/tonyozr/PawShell). Both need `XSTAGE_BIN` and
+[PawShell](https://github.com/tonyozr/PawShell). All need `XSTAGE_BIN` and
 `XSTAGE_STATE_DIR`, the latter a fresh temporary directory.
 
 - `checks/unix_tray.rs` goes to `crates/paw-x11/examples`. Run
@@ -40,6 +40,10 @@ The files in `checks` are examples to be copied into a scratch copy of
 - `checks/paw_host.rs` goes to `crates/paw-xserver/examples`. Run
   `cargo run -p paw-xserver --example paw_host` with a disposable `HOME` and
   `XAUTHORITY`. It runs XStage against the real server with two mock windows.
+- `checks/desktops.rs` goes there too and runs the same way, as `desktops`. Two
+  virtual desktops with mock windows: scenes are whole after going there and
+  back, windows are seen before they fly to their cards, a short visit touches
+  nothing.
 
 ## What has been tested
 

@@ -162,6 +162,9 @@ impl X {
             singleton,
         };
         x.check_compositor()?;
+        // Tells of a change of virtual desktops.
+        let changes = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        x.c.change_window_attributes(root, &changes)?;
         Ok(x)
     }
     /// Whether 32-bit windows are see-through now. True when that changed.
@@ -344,6 +347,10 @@ impl X {
                 .values(id, self.a.WM_PROTOCOLS)
                 .unwrap_or_default()
                 .contains(&self.a.WM_TAKE_FOCUS)
+    }
+    /// The virtual desktop shown.
+    pub fn desk(&self) -> Option<u32> {
+        self.first(self.root, self.a._NET_CURRENT_DESKTOP)
     }
     pub fn clients(&self) -> Result<Vec<Client>> {
         let a = &self.a;

@@ -38,6 +38,10 @@ const GRACE: Duration = Duration::from_secs(15);
 const RELAUNCH: u32 = 1;
 const TOGGLE: u32 = 2;
 const QUIT: u32 = 3;
+/// After a change of virtual desktops the windows of the new one are left
+/// as they are for a while: they are seen, then put away. It may also have
+/// been a short visit.
+const ARRIVE: Duration = Duration::from_millis(450);
 fn should_toggle(action: u32, elapsed: Duration) -> bool {
     action == TOGGLE || (action == RELAUNCH && elapsed >= GRACE)
 }
@@ -57,6 +61,13 @@ fn state_file() -> Result<PathBuf> {
     fs::create_dir_all(&dir)?;
     Ok(dir.join("enabled"))
 }
+/// On the way to another virtual desktop.
+struct Arrival {
+    since: Instant,
+    from: Option<u32>,
+    /// Active at once: somebody went there for this window.
+    chosen: Option<Id>,
+}
 struct App {
     x: X,
     ui: Ui,
@@ -75,6 +86,9 @@ struct App {
     path: PathBuf,
     settle: Instant,
     desk: Option<u32>,
+    arrival: Option<Arrival>,
+    /// Time to look at the windows again.
+    look: bool,
     /// The frame asked for is there: time for the next.
     frame: bool,
     /// Came in while something else was waited for.
@@ -105,6 +119,7 @@ impl App {
         }
         self.finish_leaving()?;
         self.restore();
+        self.arrival = None;
         self.scenes = Scenes::default();
         self.ui.images.clear();
         self.ui.bounds.clear();
@@ -276,24 +291,20 @@ impl App {
         }
         Ok(())
     }
-    /// Covers the windows about to go with their pictures. Where those fly
-    /// is only known once there is a card.
+    /// Covers the windows about to go, bottom to top, with their pictures.
+    /// Where those fly is only known once there are cards.
     fn leave(&mut self, gone: &[Id]) -> Result<()> {
-        let cards = self.scenes.cards();
-        let Some((id, _, group)) = cards.iter().find(|c| gone.contains(&c.0)) else {
-            return Ok(());
-        };
-        let id = *id;
-        let group: Vec<Id> = (group.iter().copied())
-            .filter(|w| gone.contains(w))
-            .collect();
-        if let Some(mut flight) = reveal::Flight::new(&self.ui, &group)
+        let all = self.scenes.cards();
+        let card = |w: &Id| all.iter().find(|c| c.2.contains(w)).map(|c| (*w, c.0));
+        let cards: Vec<(Id, Id)> = gone.iter().filter_map(card).collect();
+        let windows: Vec<Id> = cards.iter().map(|c| c.0).collect();
+        if let Some(mut flight) = reveal::Flight::new(&self.ui, &windows)
             && flight.draw(&self.x, &mut self.trail).is_ok()
         {
-            self.ui.awaited = Some(id);
+            self.ui.awaited = cards.iter().map(|c| c.1).collect();
             self.leaving = Some(reveal::Leaving {
                 flight,
-                id,
+                cards,
                 landed: None,
             });
             self.seen(self.trail.window)?;
@@ -303,7 +314,7 @@ impl App {
     /// Follows a window the user drags, and puts it back among the cards
     /// when it is dropped on them.
     fn follow(&mut self, now: Instant) -> Result<()> {
-        if !self.ui.enabled || self.ui.drag.is_some() {
+        if !self.ui.enabled || self.ui.drag.is_some() || self.arrival.is_some() {
             return Ok(());
         }
         let Some(p) = self.carry.pointer(&self.x, self.control, now)? else {
@@ -339,18 +350,72 @@ impl App {
         }
         Ok(())
     }
+    /// Follows a change of virtual desktops. True while the windows are to be
+    /// left alone.
+    fn travels(&mut self) -> Result<bool> {
+        let desk = self.x.desk();
+        if self.desk != desk {
+            let first = self.desk.is_none() && self.scenes.groups.is_empty();
+            let from = std::mem::replace(&mut self.desk, desk);
+            if first {
+                return Ok(false);
+            }
+            // Not `finish_reveal`: windows shown or active there would take
+            // the user back.
+            if self.reveal.take().is_some() {
+                self.overlay.park(&self.x)?;
+            }
+            self.finish_leaving()?;
+            self.ui.drag = None;
+            self.ui.carried = None;
+            self.carry = Default::default();
+            let from = self.arrival.take().map_or(from, |a| a.from);
+            if from == desk {
+                // Back already: nothing has been touched.
+                return Ok(false);
+            }
+            self.arrival = Some(Arrival {
+                since: Instant::now(),
+                from,
+                chosen: self.x.first(self.x.root, self.x.a._NET_ACTIVE_WINDOW),
+            });
+            // The cards are of the desktop left.
+            self.ui.layout(&self.x, &Scenes::default(), &[])?;
+            self.x.c.flush()?;
+        }
+        Ok((self.arrival.as_ref()).is_some_and(|a| a.since.elapsed() < ARRIVE))
+    }
     fn refresh(&mut self, explicit: Option<Id>, time: u32) -> Result<()> {
         if !self.ui.enabled {
             return Ok(());
         }
-        let desk = self.x.first(self.x.root, self.x.a._NET_CURRENT_DESKTOP);
-        if self.desk != desk {
-            self.reset()?;
-            self.desk = desk;
+        if self.travels()? {
+            return Ok(());
         }
         let clients = self.x.clients()?;
+        // Changed while they were read: they may be of either desktop.
+        if self.desk != self.x.desk() {
+            self.look = true;
+            return Ok(());
+        }
+        let mut explicit = explicit;
+        let arrival = self.arrival.take();
+        // Otherwise it was just another number for the same desktop.
+        let arrived = arrival.is_some() && !self.scenes.is_of(&clients);
+        if arrived {
+            for id in self.scenes.part() {
+                let _ = self.x.show(id);
+            }
+        }
         let previous = self.scenes.active;
         let mut flights = self.scenes.sync(&clients);
+        if arrived && explicit.is_none() {
+            // The window that was active there, unless another was asked
+            // for. The system may have picked any of them.
+            let there = |id: &Id| clients.iter().any(|w| w.id == *id && !w.hidden);
+            let chosen = arrival.and_then(|a| a.chosen).filter(there);
+            explicit = chosen.or(self.scenes.active.filter(there));
+        }
         self.ui
             .bounds
             .retain(|id, _| self.scenes.index(*id).is_some());
@@ -382,7 +447,7 @@ impl App {
             self.scenes.select(id);
         }
         let (show, hide) = self.scenes.changes(&clients, explicit);
-        if previous.is_some() || self.home.is_some() {
+        if previous.is_some() || self.home.is_some() || arrived {
             flights.extend_from_slice(&hide);
         }
         self.ui.overlap = false;
@@ -457,9 +522,10 @@ impl App {
         }
         self.ui.layout(&self.x, &self.scenes, &flights)?;
         if let Some(l) = &mut self.leaving {
-            match self.ui.slot(l.id) {
-                Some(slot) => l.flight.leave(slot),
-                None => self.finish_leaving()?,
+            let (ui, cards) = (&self.ui, &l.cards);
+            let slot = |w| ui.slot(cards.iter().find(|c| c.0 == w)?.1);
+            if !l.flight.leave(slot) {
+                self.finish_leaving()?;
             }
         }
         // Whole pictures are large: kept only for what may fly next.
@@ -492,6 +558,11 @@ impl App {
             Event::SelectionClear(e) if e.selection == self.x.singleton => return Ok(false),
             Event::DestroyNotify(e) if e.window == self.ui.icon => self.ui.icon = 0,
             Event::PresentCompleteNotify(_) => self.frame = true,
+            Event::PropertyNotify(e)
+                if e.window == self.x.root && e.atom == self.x.a._NET_CURRENT_DESKTOP =>
+            {
+                self.look = true;
+            }
             Event::Expose(e) if e.count == 0 => self.ui.paint(&self.x, e.window)?,
             Event::ButtonPress(e) if e.detail == 1 => {
                 if let Some(card) = self.ui.cards.iter().find(|c| c.w == e.event) {
@@ -557,7 +628,10 @@ impl App {
             let now = Instant::now();
             self.transitions.cleanup(&self.x, false);
             let still = self.reveal.is_none() && self.leaving.is_none() && self.ui.drag.is_none();
-            if still && now >= next && now >= self.settle {
+            if std::mem::take(&mut self.look) && self.ui.enabled {
+                self.travels()?;
+            }
+            if still && (now >= next || self.arrival.is_some()) && now >= self.settle {
                 self.refresh(None, 0)?;
                 next = Instant::now() + Duration::from_millis(250);
             }
@@ -663,6 +737,8 @@ pub fn run(enabled: bool) -> Result<()> {
         path,
         settle: started,
         desk: None,
+        arrival: None,
+        look: false,
         frame: false,
         pending: VecDeque::new(),
     };

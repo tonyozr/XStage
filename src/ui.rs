@@ -172,8 +172,8 @@ pub struct Ui {
     icons: HashMap<Id, Option<Picture>>,
     motion: Vec<Motion>,
     since: Instant,
-    /// Its card stays away until its picture has flown there.
-    pub awaited: Option<Id>,
+    /// Their cards stay away until their pictures have flown there.
+    pub awaited: Vec<Id>,
     pub images: HashMap<Id, Preview>,
     pub drag: Option<Drag>,
     /// Where the pointer has a window the user drags by its title.
@@ -220,7 +220,7 @@ impl Ui {
             icons: HashMap::new(),
             motion: vec![],
             since: Instant::now(),
-            awaited: None,
+            awaited: vec![],
             images: HashMap::new(),
             drag: None,
             carried: None,
@@ -503,15 +503,16 @@ impl Ui {
         r.y += motion.target as i16;
         Some(r)
     }
-    /// Puts the awaited card in its place at once.
+    /// Puts the awaited cards in their places at once.
     pub fn land(&mut self, x: &X) -> Result<()> {
-        if let Some(id) = self.awaited.take()
-            && let Some(card) = self.cards.iter().find(|c| c.id == id)
-            && let Some(m) = self.motion.iter_mut().find(|m| m.w == card.w)
-        {
-            (m.left, m.top) = (0, m.target);
-            let place = ConfigureWindowAux::new().x(0).y(m.target);
-            x.c.configure_window(m.w, &place)?;
+        for id in std::mem::take(&mut self.awaited) {
+            if let Some(card) = self.cards.iter().find(|c| c.id == id)
+                && let Some(m) = self.motion.iter_mut().find(|m| m.w == card.w)
+            {
+                (m.left, m.top) = (0, m.target);
+                let place = ConfigureWindowAux::new().x(0).y(m.target);
+                x.c.configure_window(m.w, &place)?;
+            }
         }
         Ok(())
     }
@@ -597,7 +598,7 @@ impl Ui {
             return self.guide(x, at);
         }
         (self.drop, self.outside) = (None, false);
-        if self.cards.is_empty() || self.awaited.is_some() || now < self.next_pointer {
+        if self.cards.is_empty() || !self.awaited.is_empty() || now < self.next_pointer {
             return Ok(());
         }
         self.next_pointer = now + Duration::from_millis(30);
@@ -627,10 +628,10 @@ impl Ui {
         }
         let elapsed = now.saturating_duration_since(self.since).as_secs_f32();
         self.moving = false;
-        let awaited = self.cards.iter().find(|c| Some(c.id) == self.awaited);
-        let awaited = awaited.map(|c| c.w);
+        let awaited = self.cards.iter().filter(|c| self.awaited.contains(&c.id));
+        let awaited: Vec<Id> = awaited.map(|c| c.w).collect();
         for (i, m) in self.motion.iter().enumerate() {
-            if awaited == Some(m.w) {
+            if awaited.contains(&m.w) {
                 self.moving = true;
                 continue;
             }
