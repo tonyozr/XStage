@@ -36,7 +36,7 @@ pub struct Scenes {
     /// Put back among the cards and not minimized yet. It still has the
     /// focus, which must not bring its scene back.
     pub leaving: Option<Id>,
-    visible: HashSet<Id>,
+    pub visible: HashSet<Id>,
     parked: HashSet<Id>,
     labels: HashMap<Id, String>,
     apps: HashMap<Id, String>,

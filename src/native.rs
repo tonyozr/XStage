@@ -1,6 +1,5 @@
 //! PawShell's native windows have synthetic XIDs. Only touch an HWND
-//! when the PID and title supplied by the server identify a unique window,
-//! or the process has just one.
+//! when the PID and title supplied by the server tell which it is.
 use crate::x::X;
 use std::ptr::null_mut;
 use windows_sys::Win32::{
@@ -13,8 +12,9 @@ use x11rb::protocol::xproto::AtomEnum;
 struct Search {
     pid: u32,
     title: String,
-    found: Option<HWND>,
-    /// All app windows of the process.
+    /// The process's app windows of that title.
+    named: Vec<HWND>,
+    /// All its app windows.
     all: Vec<HWND>,
 }
 unsafe extern "system" fn visit(hwnd: HWND, data: isize) -> i32 {
@@ -33,17 +33,12 @@ unsafe extern "system" fn visit(hwnd: HWND, data: isize) -> i32 {
             search.all.push(hwnd);
         }
         if String::from_utf16_lossy(&buf[..n as usize]) == search.title {
-            if search.found.is_some() {
-                search.found = None;
-                search.all.clear();
-                return 0;
-            }
-            search.found = Some(hwnd);
+            search.named.push(hwnd);
         }
         1
     }
 }
-fn lookup(x: &X, id: u32) -> Option<(HWND, u32)> {
+fn lookup(x: &X, id: u32) -> Option<Search> {
     // An X client's own window: its PID may be of another machine (WSL).
     if !x.text(id, AtomEnum::WM_CLIENT_MACHINE.into()).is_empty() {
         return None;
@@ -56,53 +51,59 @@ fn lookup(x: &X, id: u32) -> Option<(HWND, u32)> {
     let mut search = Search {
         pid,
         title,
-        found: None,
+        named: vec![],
         all: vec![],
     };
     unsafe {
         EnumWindows(Some(visit), (&mut search as *mut Search) as isize);
     }
-    // Some titles change all the time, as a terminal's with a spinner in it.
-    let only = match search.all[..] {
-        [hwnd] => Some(hwnd),
-        _ => None,
-    };
-    Some((search.found.or(only)?, pid))
+    Some(search)
 }
 
-pub struct Suppressed(HWND, u32);
+/// Windows whose minimizing and restoring is not animated by the system.
+/// Which of a process's windows is meant may not be known (two calculators;
+/// titles that change all the time, as a terminal's with a spinner in it):
+/// then it is all that may be, for a moment.
+pub struct Suppressed(Vec<HWND>, u32);
 impl Suppressed {
     pub fn new(x: &X, id: u32) -> Option<Self> {
-        let (hwnd, pid) = lookup(x, id)?;
-        unsafe {
-            let attr = DWMWA_TRANSITIONS_FORCEDISABLED as u32;
-            // It can only be set: reading it fails.
-            if DwmSetWindowAttribute(hwnd, attr, (&1i32 as *const i32).cast(), 4) < 0 {
-                return None;
+        let found = lookup(x, id)?;
+        let windows = if found.named.is_empty() {
+            found.all
+        } else {
+            found.named
+        };
+        let guard = Self(windows, found.pid);
+        guard.set(true);
+        Some(guard)
+    }
+    /// It can only be set: reading it fails.
+    pub fn set(&self, on: bool) {
+        let attr = DWMWA_TRANSITIONS_FORCEDISABLED as u32;
+        let on = i32::from(on);
+        for &hwnd in &self.0 {
+            unsafe {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == self.1 {
+                    DwmSetWindowAttribute(hwnd, attr, (&on as *const i32).cast(), 4);
+                }
             }
         }
-        Some(Self(hwnd, pid))
     }
 }
 impl Drop for Suppressed {
     fn drop(&mut self) {
-        unsafe {
-            let mut pid = 0;
-            GetWindowThreadProcessId(self.0, &mut pid);
-            if pid == self.1 {
-                DwmSetWindowAttribute(
-                    self.0,
-                    DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-                    (&0i32 as *const i32).cast(),
-                    4,
-                );
-            }
-        }
+        self.set(false);
     }
 }
 
 pub fn icon(x: &X, id: u32) -> Option<crate::picture::Picture> {
-    let (hwnd, _) = lookup(x, id)?;
+    let found = lookup(x, id)?;
+    let hwnd = match (&found.named[..], &found.all[..]) {
+        ([hwnd, ..], _) | ([], [hwnd]) => *hwnd,
+        _ => return None,
+    };
     unsafe {
         let mut handle = 0;
         SendMessageTimeoutW(

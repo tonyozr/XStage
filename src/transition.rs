@@ -12,7 +12,7 @@ struct Hint {
 pub struct Transitions {
     hints: Vec<(Instant, Hint)>,
     #[cfg(windows)]
-    native: Vec<(Instant, crate::native::Suppressed)>,
+    native: Vec<(Instant, Id, crate::native::Suppressed)>,
 }
 
 impl Transitions {
@@ -20,8 +20,10 @@ impl Transitions {
         let until = Instant::now() + Duration::from_millis(250);
         #[cfg(windows)]
         if x.paw {
+            // The one before would end this one early.
+            self.native.retain(|(_, of, _)| *of != id);
             if let Some(guard) = crate::native::Suppressed::new(x, id) {
-                self.native.push((until, guard));
+                self.native.push((until, id, guard));
             }
             return;
         }
@@ -56,7 +58,14 @@ impl Transitions {
     pub fn cleanup(&mut self, x: &X, all: bool) {
         let now = Instant::now();
         #[cfg(windows)]
-        self.native.retain(|(until, _)| !all && *until > now);
+        {
+            let before = self.native.len();
+            self.native.retain(|(until, ..)| !all && *until > now);
+            if self.native.len() != before {
+                // Two may be about the same window, see `Suppressed`.
+                self.native.iter().for_each(|(.., guard)| guard.set(true));
+            }
+        }
         if self.hints.is_empty() {
             return;
         }

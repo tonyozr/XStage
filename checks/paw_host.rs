@@ -76,7 +76,8 @@ fn main() {
         if let Ok(e) = events.try_recv() {
             match e {
                 HostEvent::Tray(w) => icon = w,
-                HostEvent::Mapped(w) => card = w,
+                // Not the ones pictures fly in.
+                HostEvent::Mapped(w) if s.toplevel(w).is_some_and(|t| t.width == 186) => card = w,
                 _ => {}
             }
         } else {

@@ -19,7 +19,7 @@ x11rb::atom_manager! {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_WM_DESKTOP, _NET_CURRENT_DESKTOP,
         _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_SKIP_TASKBAR,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DOCK,
-        _NET_WM_NAME, _NET_WM_ICON_GEOMETRY, _NET_MOVERESIZE_WINDOW, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
+        _NET_WM_NAME, _NET_WM_ICON_GEOMETRY, _NET_MOVERESIZE_WINDOW, _NET_RESTACK_WINDOW, _NET_WM_ICON, _NET_WM_PID, UTF8_STRING, WM_CHANGE_STATE, WM_STATE,
         WM_PROTOCOLS, WM_TAKE_FOCUS,
         _NET_SYSTEM_TRAY_OPCODE, _XEMBED_INFO, _XSTAGE_CONTROL, _XSTAGE_ENABLED,
         _XSETTINGS_SETTINGS,
@@ -441,6 +441,32 @@ impl X {
     pub fn show(&self, id: Id) -> Result<()> {
         self.c.map_window(id)?.check()?;
         Ok(())
+    }
+    /// Puts a window over the others, without the focus.
+    pub fn raise(&self, id: Id) -> Result<()> {
+        if self.paw {
+            let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+            self.c.configure_window(id, &above)?;
+            return Ok(());
+        }
+        let data = [2, 0, StackMode::ABOVE.into(), 0, 0];
+        self.send(self.root, id, self.a._NET_RESTACK_WINDOW, data)
+    }
+    /// What stands for a window among the root's children: its frame, if a
+    /// window manager gave it one.
+    pub fn frame(&self, id: Id) -> Option<Id> {
+        if self.paw {
+            return Some(id);
+        }
+        let mut frame = id;
+        loop {
+            let tree = self.c.query_tree(frame).ok()?.reply().ok()?;
+            match tree.parent {
+                x11rb::NONE => return None,
+                parent if parent == tree.root => return Some(frame),
+                parent => frame = parent,
+            }
+        }
     }
     pub fn focus(&self, id: Id, time: u32) -> Result<()> {
         if self.paw {

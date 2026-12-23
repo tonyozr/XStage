@@ -17,7 +17,7 @@ windows and those of X applications alike.
   current scene, dragged back onto the cards or split off into their own.
 - **Virtual desktops**: each has scenes of its own, remembered while XStage runs.
   On the way back all windows are seen for a moment, then those of the other
-  scenes fly to their cards.
+  scenes fly to their cards, behind the active window.
 - **Cards**: the six most recently used scenes, newest first, each with a
   picture of its window and the icons of its applications.
 - **Animations on the server**: pictures of windows stay in the X server.

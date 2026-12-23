@@ -170,6 +170,10 @@ impl App {
                 self.transitions.prepare(&self.x, id, Some(from));
             }
             self.show(incoming, Some(target), time);
+            // Those that leave go on behind it.
+            if self.leaving.is_some() {
+                let _ = self.trail.put_under(&self.x, Some(target));
+            }
         }
     }
     fn finish_reveal(&mut self) -> Result<()> {
@@ -298,6 +302,21 @@ impl App {
         let card = |w: &Id| all.iter().find(|c| c.2.contains(w)).map(|c| (*w, c.0));
         let cards: Vec<(Id, Id)> = gone.iter().filter_map(card).collect();
         let windows: Vec<Id> = cards.iter().map(|c| c.0).collect();
+        if !cards.is_empty() {
+            // Pictures only pass behind the windows that stay: these come
+            // over those that go, then the pictures in between.
+            let scene = self.scenes.current().map(|i| &self.scenes.groups[i]);
+            let mut stay: Vec<Id> = (scene.into_iter().flatten().copied())
+                .filter(|&id| self.scenes.visible.contains(&id) && self.x.viewable(id))
+                .collect();
+            stay.sort_by_key(|id| Some(*id) == self.scenes.active);
+            for &id in &stay {
+                self.x.raise(id)?;
+            }
+            // Else a picture comes from a card, over those that go.
+            let over = stay.first().copied().unwrap_or(self.overlay.window);
+            self.trail.put_under(&self.x, Some(over))?;
+        }
         if let Some(mut flight) = reveal::Flight::new(&self.ui, &windows)
             && flight.draw(&self.x, &mut self.trail).is_ok()
         {
@@ -449,6 +468,23 @@ impl App {
         let (show, hide) = self.scenes.changes(&clients, explicit);
         if previous.is_some() || self.home.is_some() || arrived {
             flights.extend_from_slice(&hide);
+        }
+        if arrived {
+            // Windows of cards that are minimized already: the overview they
+            // came from has them open, so they go to their cards as well.
+            let cards = self.scenes.cards();
+            for w in clients.iter().filter(|w| w.hidden) {
+                if cards.iter().any(|c| c.2.contains(&w.id))
+                    && !flights.contains(&w.id)
+                    && self.x.paw
+                    && let Ok(r) = self.x.bounds(w.id)
+                    && let Ok(p) = self.x.capture(w.id)
+                {
+                    self.ui.bounds.insert(w.id, r);
+                    self.ui.images.insert(w.id, p);
+                    flights.insert(0, w.id);
+                }
+            }
         }
         self.ui.overlap = false;
         for w in clients

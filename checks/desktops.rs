@@ -252,6 +252,36 @@ fn main() {
     settle(1500);
     assert_eq!(host.focused(), other);
     assert!(host.visible().contains(&other.unwrap()) && !host.visible().contains(&3));
+    // Windows minimized there fly to their cards too: they were seen open on
+    // the way.
+    host.switch_desktop(1);
+    settle(1500);
+    let minimize = |on| {
+        let mut state = host.0.lock().unwrap();
+        let State {
+            windows,
+            later,
+            focus,
+            ..
+        } = &mut *state;
+        later.clear();
+        for (_, w) in windows.iter_mut().filter(|w| w.0 == 0) {
+            w.minimized = on && Some(w.id) != other;
+        }
+        *focus = other.unwrap();
+    };
+    minimize(true);
+    host.switch_desktop(0);
+    host.0.lock().unwrap().focus = other.unwrap();
+    let since = Instant::now();
+    let mut flew = false;
+    while since.elapsed() < Duration::from_millis(1200) {
+        flew |= flies();
+        sleep(Duration::from_millis(3));
+    }
+    assert!(flew, "minimized ones fly");
+    minimize(false);
+    settle(1500);
     assert!(cmd.arg("--quit").status().unwrap().success());
     assert!(child.wait().unwrap().success());
     assert_eq!(host.visible(), set(&[1, 2, 3, 4]));

@@ -26,6 +26,8 @@ pub struct Overlay {
     depth: u8,
     size: (u16, u16),
     away: bool,
+    /// The window it stays right under, or it is over all.
+    under: Option<Id>,
 }
 
 const AWAY: i32 = -32000;
@@ -56,6 +58,7 @@ impl Overlay {
             depth,
             size: (1, 1),
             away: false,
+            under: None,
         };
         overlay.fit(x)?;
         overlay.park(x)?;
@@ -99,15 +102,28 @@ impl Overlay {
         Ok(())
     }
 
+    fn stacked(&self) -> ConfigureWindowAux {
+        let place = ConfigureWindowAux::new();
+        match self.under {
+            Some(w) => place.sibling(w).stack_mode(StackMode::BELOW),
+            None => place.stack_mode(StackMode::ABOVE),
+        }
+    }
+
     pub fn raise(&self, x: &X) -> Result<()> {
-        let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
-        x.c.configure_window(self.window, &above)?;
+        x.c.configure_window(self.window, &self.stacked())?;
         Ok(())
+    }
+
+    /// Keeps it right under a window from now on, or over all.
+    pub fn put_under(&mut self, x: &X, window: Option<Id>) -> Result<()> {
+        self.under = window.and_then(|w| x.frame(w));
+        self.raise(x)
     }
 
     /// Puts pictures on the screen, bottom to top, in place of those before.
     fn show(&mut self, x: &X, pictures: &[(&Shot, Rectangle)], opacity: f32) -> Result<()> {
-        let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+        let place = self.stacked();
         if self.depth == 32 && self.away {
             self.fit(x)?;
         }
@@ -136,11 +152,11 @@ impl Overlay {
                 shot.draw(x, canvas, op, r, r, opacity)?;
             }
             if self.away {
-                x.c.configure_window(self.window, &above.x(0).y(0))?;
+                x.c.configure_window(self.window, &place.x(0).y(0))?;
             }
         } else if let Some(&(shot, r)) = pictures.last() {
             // Opaque: as large as the picture, so there is just one.
-            let place = above
+            let place = place
                 .x(i32::from(r.x))
                 .y(i32::from(r.y))
                 .width(u32::from(r.width))
